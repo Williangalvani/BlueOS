@@ -15,6 +15,8 @@
                   dense
                   disabled
                   :label="device.deviceName"
+                  data-testid="compass-mask-checkbox-disabled"
+                  :data-compass-param="device.param"
                 />
               </div>
               <v-checkbox
@@ -25,6 +27,8 @@
                 :value="device.param"
                 :background-color="getCompassColor(device.deviceIdNumber - 1)"
                 data-testid="compass-mask-checkbox"
+                :data-compass-param="device.param"
+                :data-priority-slot="calibration_slots[device.param]"
               />
             </div>
           </v-col>
