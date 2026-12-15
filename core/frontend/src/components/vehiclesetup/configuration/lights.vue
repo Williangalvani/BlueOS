@@ -10,6 +10,7 @@
           :item-text="friendlyName"
           :item-value="'name'"
           :label="t`Lights 1`"
+          @change="setLights($event, lights1_value)"
         />
       </v-card-text>
     </v-card>
@@ -23,6 +24,7 @@
           :item-text="friendlyName"
           :item-value="'name'"
           :label="t`Lights 2`"
+          @change="setLights($event, lights2_value)"
         />
       </v-card-text>
     </v-card>
@@ -100,12 +102,6 @@ export default {
     },
     lights2_param(new_value: Parameter | undefined) {
       this.lights2_new_param = new_value?.name
-    },
-    lights1_new_param(new_param_name: string | undefined) {
-      this.setLights(new_param_name, this.lights1_value)
-    },
-    lights2_new_param(new_param_name: string | undefined) {
-      this.setLights(new_param_name, this.lights2_value)
     },
   },
   mounted() {
