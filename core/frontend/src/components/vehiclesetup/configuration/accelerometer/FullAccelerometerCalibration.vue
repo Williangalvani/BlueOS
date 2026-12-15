@@ -268,6 +268,8 @@ export default {
               this.cleanup()
               ack_listener.discard()
               this.readCalibration()
+              // ArduPilot refuses to arm ("Accels calibrated requires reboot") until rebooted
+              autopilot_data.setRebootRequired(true)
               break
             case AccelcalVehiclePos.ACCELCAL_VEHICLE_POS_FAILED:
               this.state = CalState.FAIL
