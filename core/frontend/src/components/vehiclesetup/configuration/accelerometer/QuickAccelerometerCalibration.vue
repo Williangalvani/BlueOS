@@ -81,6 +81,23 @@ export default {
   },
   methods: {
     doCalibration() {
+      let timeout = 0
+      this.state = states.CALIBRATION_STARTED
+      const ack_listener = mavlink2rest.startListening('COMMAND_ACK').setCallback((message) => {
+        if (message?.message?.command?.type === 'MAV_CMD_PREFLIGHT_CALIBRATION') {
+          clearTimeout(timeout)
+          ack_listener.discard()
+          if (message.message.result.type !== 'MAV_RESULT_ACCEPTED') {
+            console.error(`Unexpected answer to quick accel calibration: ${message.message.result.type}`)
+            this.error_message = t`Calibration failed: ${message.message.result.type}`
+            this.state = states.FAILED
+            return
+          }
+          this.state = states.CALIBRATED
+          setTimeout(() => { this.dialog = false }, 2000)
+          setTimeout(() => { this.state = states.IDLE }, 3000)
+        }
+      }).setFrequency(0)
       mavlink2rest.sendMessage({
         header: {
           system_id: 255,
@@ -104,28 +121,13 @@ export default {
           confirmation: 1,
         },
       })
-      let timeout = 0
-      this.state = states.CALIBRATION_STARTED
-      const ack_listener = mavlink2rest.startListening('COMMAND_ACK').setCallback((message) => {
-        if (message?.message?.command?.type === 'MAV_CMD_PREFLIGHT_CALIBRATION') {
-          clearTimeout(timeout)
-          ack_listener.discard()
-          if (message.message.result.type !== 'MAV_RESULT_ACCEPTED') {
-            console.error(`Unexpected answer to quick accel calibration: ${message.message.result.type}`)
-            this.error_message = t`Calibration failed: ${message.message.result.type}`
-            this.state = states.FAILED
-            return
-          }
-          this.state = states.CALIBRATED
-          setTimeout(() => { this.dialog = false }, 2000)
-          setTimeout(() => { this.state = states.IDLE }, 3000)
-        }
-      }).setFrequency(0)
+      // ArduPilot's simple_accel_cal() keeps trying for up to 10 s (~10.8 s with filter settle,
+      // EXPECT_DELAY_MS(20000)) before replying MAV_RESULT_FAILED, so the ACK can take that long
       timeout = setTimeout(() => {
         ack_listener.discard()
         this.error_message = t`Calibration failed: no answer from the vehicle`
         this.state = states.FAILED
-      }, 5000)
+      }, 20000)
     },
   },
 }
