@@ -1,6 +1,5 @@
 # pylint: disable=redefined-outer-name
 import asyncio
-import hmac
 import json
 from typing import Any, Dict, List
 from unittest import mock
@@ -9,15 +8,31 @@ import pytest
 from bluetooth_wifi import protocol
 from bluetooth_wifi.protocol import (
     COMMAND_CHAR_UUID,
+    SCAN_CHAR_UUID,
     SERVICE_UUID,
     STATUS_CHAR_UUID,
     ChunkedWriteBuffer,
     CommandHandler,
     InvalidWriteOffset,
     WriteBufferOverflow,
+    encode_json,
+    read_offset,
     slice_for_offset,
+    status_change_key,
 )
-from tests.helpers import SECRET, WIFI_PASSWORD, FakeWifi, LogCapture, assert_no_secrets
+from dbus_next.signature import Variant
+from tests.helpers import (
+    HOTSPOT_PASSWORD,
+    SCAN_NETWORKS,
+    SYSTEM_STATUS,
+    WIFI_PASSWORD,
+    FakeSystem,
+    FakeWifi,
+    LogCapture,
+    assert_no_secrets,
+)
+
+NOW = 1_766_000_000
 
 
 def encode(obj: Any) -> bytes:
@@ -26,14 +41,21 @@ def encode(obj: Any) -> bytes:
 
 def connect_cmd(**overrides: Any) -> Dict[str, Any]:
     cmd: Dict[str, Any] = {
-        "cmd": "connect",
+        "cmd": "connect_wifi",
         "ssid": "BoatNet",
         "password": WIFI_PASSWORD,
         "hidden": False,
-        "token": SECRET,
     }
     cmd.update(overrides)
     return cmd
+
+
+def ok_result(cmd: str) -> Dict[str, Any]:
+    return {"ok": True, "cmd": cmd, "error": None, "ts": NOW}
+
+
+def error_result(cmd: Any, error: str) -> Dict[str, Any]:
+    return {"ok": False, "cmd": cmd, "error": error, "ts": NOW}
 
 
 @pytest.fixture
@@ -42,285 +64,338 @@ def wifi() -> FakeWifi:
 
 
 @pytest.fixture
-def handler(wifi: FakeWifi) -> CommandHandler:
-    return CommandHandler(wifi, SECRET)
+def system() -> FakeSystem:
+    return FakeSystem()
+
+
+@pytest.fixture
+def handler(wifi: FakeWifi, system: FakeSystem) -> CommandHandler:
+    return CommandHandler(wifi, system, clock=lambda: NOW + 0.7)
 
 
 def test_uuids() -> None:
     assert SERVICE_UUID == "7b4e0001-3c91-4d8a-9b2f-6a1e5c8d0000"
     assert STATUS_CHAR_UUID == "7b4e0002-3c91-4d8a-9b2f-6a1e5c8d0000"
     assert COMMAND_CHAR_UUID == "7b4e0003-3c91-4d8a-9b2f-6a1e5c8d0000"
+    assert SCAN_CHAR_UUID == "7b4e0004-3c91-4d8a-9b2f-6a1e5c8d0000"
 
 
-def test_secret_is_required(wifi: FakeWifi) -> None:
-    with pytest.raises(ValueError):
-        CommandHandler(wifi, "")
+class TestCommands:
+    @pytest.mark.asyncio
+    async def test_connect(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        result = await handler.handle_raw(encode(connect_cmd()))
+        assert result == ok_result("connect_wifi")
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False)]
+        assert handler.last_cmd == ok_result("connect_wifi")
 
+    @pytest.mark.asyncio
+    async def test_legacy_connect_alias(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        assert await handler.handle(connect_cmd(cmd="connect")) == ok_result("connect_wifi")
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False)]
 
-@pytest.mark.asyncio
-async def test_connect_with_valid_token(handler: CommandHandler, wifi: FakeWifi) -> None:
-    result = await handler.handle_raw(encode(connect_cmd()))
-    assert result["ok"]
-    assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False)]
-    assert handler.last_cmd == {"cmd": "connect", "ok": True, "message": "accepted"}
+    @pytest.mark.asyncio
+    async def test_connect_hidden(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        await handler.handle(connect_cmd(hidden=True))
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, True)]
 
+    @pytest.mark.asyncio
+    async def test_connect_hidden_defaults_false_and_password_optional(
+        self, handler: CommandHandler, wifi: FakeWifi
+    ) -> None:
+        cmd = connect_cmd()
+        del cmd["hidden"], cmd["password"]
+        assert (await handler.handle(cmd))["ok"]
+        assert wifi.calls == [("connect", "BoatNet", "", False)]
 
-@pytest.mark.asyncio
-async def test_connect_hidden(handler: CommandHandler, wifi: FakeWifi) -> None:
-    await handler.handle(connect_cmd(hidden=True))
-    assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, True)]
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("token", ["Tok3nAbCdEfGh123", "", None, 12345, ["x"], {"t": "x"}])
+    async def test_stray_token_is_ignored(self, handler: CommandHandler, wifi: FakeWifi, token: Any) -> None:
+        assert (await handler.handle(connect_cmd(token=token)))["ok"]
+        assert (await handler.handle({"cmd": "set_hotspot", "enabled": True, "token": token}))["ok"]
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False), ("hotspot", True)]
 
+    @pytest.mark.asyncio
+    async def test_unknown_keys_are_ignored(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        assert (await handler.handle(connect_cmd(id=7, extra={"nested": [1, 2]}, v="0.2")))["ok"]
+        assert (await handler.handle({"cmd": "scan_wifi", "limit": 3}))["ok"]
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False), ("scan",)]
 
-@pytest.mark.asyncio
-async def test_connect_hidden_defaults_false_and_password_optional(handler: CommandHandler, wifi: FakeWifi) -> None:
-    cmd = connect_cmd()
-    del cmd["hidden"], cmd["password"]
-    assert (await handler.handle(cmd))["ok"]
-    assert wifi.calls == [("connect", "BoatNet", "", False)]
+    @pytest.mark.asyncio
+    async def test_set_hotspot(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        assert await handler.handle({"cmd": "set_hotspot", "enabled": True}) == ok_result("set_hotspot")
+        assert (await handler.handle({"cmd": "set_hotspot", "enabled": False}))["ok"]
+        assert wifi.calls == [("hotspot", True), ("hotspot", False)]
 
-
-@pytest.mark.asyncio
-async def test_connect_with_invalid_token(handler: CommandHandler, wifi: FakeWifi) -> None:
-    result = await handler.handle(connect_cmd(token="wrong-token"))
-    assert not result["ok"]
-    assert "invalid token" in result["message"]
-    assert not wifi.calls
-
-
-@pytest.mark.asyncio
-async def test_connect_with_missing_token(handler: CommandHandler, wifi: FakeWifi) -> None:
-    cmd = connect_cmd()
-    del cmd["token"]
-    result = await handler.handle(cmd)
-    assert not result["ok"]
-    assert "missing token" in result["message"]
-    assert not wifi.calls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("token", ["", 12345, None, ["x"], {"t": SECRET}])
-async def test_empty_and_non_string_tokens_rejected(handler: CommandHandler, wifi: FakeWifi, token: Any) -> None:
-    assert not (await handler.handle(connect_cmd(token=token)))["ok"]
-    assert not wifi.calls
-
-
-@pytest.mark.asyncio
-async def test_token_uses_compare_digest(handler: CommandHandler) -> None:
-    with mock.patch("bluetooth_wifi.protocol.hmac.compare_digest", wraps=hmac.compare_digest) as spy:
-        await handler.handle(connect_cmd())
-    spy.assert_called_once_with(SECRET.encode(), SECRET.encode())
-
-
-@pytest.mark.asyncio
-async def test_hotspot_with_token(handler: CommandHandler, wifi: FakeWifi) -> None:
-    assert (await handler.handle({"cmd": "hotspot", "enable": True, "token": SECRET}))["ok"]
-    assert (await handler.handle({"cmd": "hotspot", "enable": False, "token": SECRET}))["ok"]
-    assert wifi.calls == [("hotspot", True), ("hotspot", False)]
-    assert handler.last_cmd is not None and handler.last_cmd["cmd"] == "hotspot"
-
-
-@pytest.mark.asyncio
-async def test_hotspot_requires_token(handler: CommandHandler, wifi: FakeWifi) -> None:
-    result = await handler.handle({"cmd": "hotspot", "enable": True})
-    assert not result["ok"]
-    assert "missing token" in result["message"]
-    result = await handler.handle({"cmd": "hotspot", "enable": True, "token": "nope"})
-    assert "invalid token" in result["message"]
-    assert not wifi.calls
-
-
-@pytest.mark.asyncio
-async def test_auth_checked_before_validation(handler: CommandHandler) -> None:
-    result = await handler.handle({"cmd": "hotspot", "enable": "yes"})
-    assert "missing token" in result["message"]
-
-
-@pytest.mark.asyncio
-async def test_status_requires_no_token_and_keeps_last_cmd(
-    handler: CommandHandler,
-) -> None:
-    await handler.handle(connect_cmd())
-    before = handler.last_cmd
-    result = await handler.handle({"cmd": "status"})
-    assert result["ok"]
-    assert handler.last_cmd == before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cmd, expected",
-    [
-        (connect_cmd(ssid=""), "ssid"),
-        (connect_cmd(ssid=None), "ssid"),
-        (connect_cmd(ssid="x" * 33), "ssid"),
-        (connect_cmd(password=123), "password"),
-        (connect_cmd(password="short"), "password"),
-        (connect_cmd(password="x" * 64), "password"),
-        (connect_cmd(hidden="true"), "hidden"),
-        ({"cmd": "hotspot", "token": SECRET}, "enable"),
-        ({"cmd": "hotspot", "enable": 1, "token": SECRET}, "enable"),
-        ({"cmd": "reboot", "token": SECRET}, "unknown command"),
-        ({"ssid": "x"}, "cmd"),
-        ({"cmd": 5}, "cmd"),
-    ],
-)
-async def test_validation_errors(handler: CommandHandler, wifi: FakeWifi, cmd: Dict[str, Any], expected: str) -> None:
-    result = await handler.handle(cmd)
-    assert not result["ok"]
-    assert expected in result["message"]
-    assert "short" not in result["message"]
-    assert not wifi.calls
-
-
-@pytest.mark.asyncio
-async def test_64_char_hex_psk_is_accepted(handler: CommandHandler) -> None:
-    assert (await handler.handle(connect_cmd(password="ab" * 32)))["ok"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        (b"not json", "not valid JSON"),
-        (b"\xff\xfe", "not valid UTF-8"),
-        (b"[1,2]", "JSON object"),
-        (b'"connect"', "JSON object"),
-    ],
-)
-async def test_invalid_payloads(handler: CommandHandler, raw: bytes, expected: str) -> None:
-    result = await handler.handle_raw(raw)
-    assert not result["ok"]
-    assert expected in result["message"]
-    assert result["cmd"] is None
-
-
-@pytest.mark.asyncio
-async def test_backend_failure_recorded() -> None:
-    handler = CommandHandler(FakeWifi(connect_ok=False), SECRET)
-    result = await handler.handle(connect_cmd())
-    assert not result["ok"]
-    assert handler.last_cmd == {"cmd": "connect", "ok": False, "message": "failed"}
-
-
-@pytest.mark.asyncio
-async def test_backend_exception_recorded(handler: CommandHandler, wifi: FakeWifi, logs: LogCapture) -> None:
-    with mock.patch.object(wifi, "connect", side_effect=RuntimeError(f"boom {WIFI_PASSWORD}")):
-        result = await handler.handle(connect_cmd())
-    assert not result["ok"]
-    assert "RuntimeError" in result["message"]
-    assert WIFI_PASSWORD not in result["message"]
-    assert WIFI_PASSWORD not in logs.text
-
-
-@pytest.mark.asyncio
-async def test_concurrent_mutating_commands_rejected(handler: CommandHandler, wifi: FakeWifi) -> None:
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def slow_connect(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
-        started.set()
-        await release.wait()
-        return {"ok": True, "message": "accepted"}
-
-    with mock.patch.object(wifi, "connect", slow_connect):
-        first = asyncio.ensure_future(handler.handle(connect_cmd()))
-        await asyncio.wait_for(started.wait(), 5)
-        result = await handler.handle({"cmd": "hotspot", "enable": True, "token": SECRET})
-        release.set()
-        assert (await asyncio.wait_for(first, 5))["ok"]
-    assert not result["ok"]
-    assert "in progress" in result["message"]
-    assert handler.last_cmd is not None and handler.last_cmd["cmd"] == "connect"
-
-
-@pytest.mark.asyncio
-async def test_status_payload_is_compact_and_includes_last_cmd(
-    handler: CommandHandler,
-) -> None:
-    assert json.loads(await handler.build_status_payload())["last_cmd"] is None
-    await handler.handle(connect_cmd())
-    raw = await handler.build_status_payload()
-    assert isinstance(raw, bytes)
-    assert b" " not in raw
-    assert raw == json.dumps(json.loads(raw), separators=(",", ":")).encode()
-    data = json.loads(raw.decode("utf-8"))
-    assert data == {
-        "ok": True,
-        "ssid": "BoatNet",
-        "wpa_state": "COMPLETED",
-        "state": "connected",
-        "ip_address": "192.168.1.42",
-        "mode": "station",
-        "hotspot_supported": True,
-        "hotspot_enabled": False,
-        "last_cmd": {"cmd": "connect", "ok": True, "message": "accepted"},
-    }
-    assert list(data) == [*protocol.STATUS_PAYLOAD_KEYS[:-1], "last_cmd"]
-
-
-@pytest.mark.asyncio
-async def test_status_payload_utf8_ssid(handler: CommandHandler, wifi: FakeWifi) -> None:
-    ssid = "Barco-\u00e7\u00e3o-\U0001f6a4"
-    wifi.status["ssid"] = ssid
-    assert ssid.encode("utf-8") in await handler.build_status_payload()
-
-
-def test_status_payload_filters_unknown_keys(handler: CommandHandler, wifi: FakeWifi) -> None:
-    status = dict(
-        wifi.status,
-        password=WIFI_PASSWORD,
-        hotspot_password="HotspotPassw0rd!",
-        token=SECRET,
-        psk="x",
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "command",
+        [
+            {"cmd": "hotspot", "enable": True},
+            {"cmd": "hotspot", "enabled": True},
+            {"cmd": "set_hotspot", "enable": True},
+        ],
     )
-    raw = handler.encode_status_payload(status).decode("utf-8")
-    assert_no_secrets(raw)
-    assert "psk" not in raw
+    async def test_legacy_hotspot_names(self, handler: CommandHandler, wifi: FakeWifi, command: Dict[str, Any]) -> None:
+        assert await handler.handle(command) == ok_result("set_hotspot")
+        assert wifi.calls == [("hotspot", True)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cmd", ["refresh", "status"])
+    async def test_refresh_keeps_last_cmd(self, handler: CommandHandler, wifi: FakeWifi, cmd: str) -> None:
+        await handler.handle(connect_cmd())
+        before = handler.last_cmd
+        assert await handler.handle({"cmd": cmd}) == ok_result("refresh")
+        assert handler.last_cmd == before
+        assert wifi.calls == [("connect", "BoatNet", WIFI_PASSWORD, False)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cmd, expected",
+        [
+            (connect_cmd(ssid=""), "ssid"),
+            (connect_cmd(ssid=None), "ssid"),
+            (connect_cmd(ssid="x" * 33), "ssid"),
+            (connect_cmd(password=123), "password"),
+            (connect_cmd(password="short"), "password"),
+            (connect_cmd(password="x" * 64), "password"),
+            (connect_cmd(hidden="true"), "hidden"),
+            ({"cmd": "set_hotspot"}, "enabled"),
+            ({"cmd": "set_hotspot", "enabled": 1}, "enabled"),
+            ({"cmd": "hotspot", "enable": "yes"}, "enabled"),
+            ({"cmd": "reboot"}, "unknown command 'reboot'"),
+            ({"ssid": "x"}, "cmd"),
+            ({"cmd": 5}, "cmd"),
+            ({"cmd": ""}, "cmd"),
+        ],
+    )
+    async def test_validation_errors(
+        self, handler: CommandHandler, wifi: FakeWifi, cmd: Dict[str, Any], expected: str
+    ) -> None:
+        result = await handler.handle(cmd)
+        assert not result["ok"]
+        assert expected in result["error"]
+        assert "short" not in result["error"]
+        assert result == handler.last_cmd
+        assert not wifi.calls
+
+    @pytest.mark.asyncio
+    async def test_unknown_command_is_an_error_result(self, handler: CommandHandler) -> None:
+        cmd = "x" * 40
+        result = await handler.handle({"cmd": cmd})
+        assert result == error_result("x" * 32, f"unknown command {'x' * 32!r}")
+
+    @pytest.mark.asyncio
+    async def test_64_char_hex_psk_is_accepted(self, handler: CommandHandler) -> None:
+        assert (await handler.handle(connect_cmd(password="ab" * 32)))["ok"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            (b"not json", "not valid JSON"),
+            (b"\xff\xfe", "not valid UTF-8"),
+            (b"[1,2]", "JSON object"),
+            (b'"connect"', "JSON object"),
+        ],
+    )
+    async def test_invalid_payloads(self, handler: CommandHandler, raw: bytes, expected: str) -> None:
+        result = await handler.handle_raw(raw)
+        assert not result["ok"]
+        assert expected in result["error"]
+        assert result["cmd"] is None
+
+    @pytest.mark.asyncio
+    async def test_backend_failure_recorded(self, system: FakeSystem) -> None:
+        handler = CommandHandler(FakeWifi(connect_ok=False), system, clock=lambda: NOW)
+        assert await handler.handle(connect_cmd()) == error_result("connect_wifi", "failed")
+        assert handler.last_cmd == error_result("connect_wifi", "failed")
+
+    @pytest.mark.asyncio
+    async def test_backend_exception_recorded(self, handler: CommandHandler, wifi: FakeWifi, logs: LogCapture) -> None:
+        with mock.patch.object(wifi, "connect", side_effect=RuntimeError(f"boom {WIFI_PASSWORD}")):
+            result = await handler.handle(connect_cmd())
+        assert result == error_result("connect_wifi", "internal error (RuntimeError)")
+        assert WIFI_PASSWORD not in logs.text
+
+    @pytest.mark.asyncio
+    async def test_concurrent_commands_rejected(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_connect(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+            started.set()
+            await release.wait()
+            return {"ok": True, "message": "accepted"}
+
+        with mock.patch.object(wifi, "connect", slow_connect):
+            first = asyncio.ensure_future(handler.handle(connect_cmd()))
+            await asyncio.wait_for(started.wait(), 5)
+            hotspot = await handler.handle({"cmd": "set_hotspot", "enabled": True})
+            scan = await handler.handle({"cmd": "scan_wifi"})
+            release.set()
+            assert (await asyncio.wait_for(first, 5))["ok"]
+        assert hotspot == error_result("set_hotspot", "another command is in progress")
+        assert scan == error_result("scan_wifi", "another command is in progress")
+        assert handler.last_cmd == ok_result("connect_wifi")
 
 
-def test_status_payload_includes_backend_error(handler: CommandHandler) -> None:
-    payload = json.loads(handler.encode_status_payload({"ok": False, "error": "unreachable"}))
-    assert payload == {"ok": False, "error": "unreachable", "last_cmd": None}
+class TestScan:
+    def test_initial_scan_payload(self, handler: CommandHandler) -> None:
+        assert handler.scan_payload() == b'{"ok":true,"networks":[],"ts":null}'
+
+    @pytest.mark.asyncio
+    async def test_scan_caches_networks(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        assert await handler.handle({"cmd": "scan_wifi"}) == ok_result("scan_wifi")
+        assert wifi.calls == [("scan",)]
+        assert handler.scan_result == {"ok": True, "networks": SCAN_NETWORKS, "ts": NOW}
+        raw = handler.scan_payload()
+        assert raw == encode_json(json.loads(raw))
+        assert json.loads(raw) == {"ok": True, "networks": SCAN_NETWORKS, "ts": NOW}
+
+    @pytest.mark.asyncio
+    async def test_scan_failure_replaces_cache(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        await handler.handle({"cmd": "scan_wifi"})
+        wifi.scan_outcome = {"ok": False, "message": "scan busy, retry", "networks": []}
+        assert await handler.handle({"cmd": "scan_wifi"}) == error_result("scan_wifi", "scan busy, retry")
+        assert json.loads(handler.scan_payload()) == {
+            "ok": False,
+            "error": "scan busy, retry",
+            "networks": [],
+            "ts": NOW,
+        }
+
+    @pytest.mark.asyncio
+    async def test_scan_exception_is_reported(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        with mock.patch.object(wifi, "scan", side_effect=RuntimeError("boom")):
+            result = await handler.handle({"cmd": "scan_wifi"})
+        assert result == error_result("scan_wifi", "internal error (RuntimeError)")
+        assert handler.scan_result["error"] == "internal error (RuntimeError)"
+        assert handler.scan_result["networks"] == []
+
+    @pytest.mark.asyncio
+    async def test_scan_result_appears_in_status(self, handler: CommandHandler) -> None:
+        await handler.handle({"cmd": "scan_wifi"})
+        assert (await handler.build_status())["last_cmd"] == ok_result("scan_wifi")
 
 
-@pytest.mark.asyncio
-async def test_no_secrets_in_payload_or_logs_after_all_commands(handler: CommandHandler, logs: LogCapture) -> None:
-    commands: List[Dict[str, Any]] = [
-        connect_cmd(),
-        connect_cmd(token="bad-" + SECRET),
-        connect_cmd(token=None),
-        connect_cmd(password="short1"),
-        connect_cmd(hidden=True),
-        {"cmd": "hotspot", "enable": True, "token": SECRET},
-        {"cmd": "hotspot", "enable": True, "token": SECRET[::-1]},
-        {"cmd": "status", "token": SECRET},
-    ]
-    for cmd in commands:
-        await handler.handle_raw(encode(cmd))
-        assert_no_secrets(
-            (await handler.build_status_payload()).decode("utf-8"),
-            SECRET[::-1],
-            "short1",
-        )
-    assert logs.records
-    assert_no_secrets(logs.text, SECRET[::-1], "short1")
+class TestStatus:
+    @pytest.mark.asyncio
+    async def test_structure(self, handler: CommandHandler) -> None:
+        status = await handler.build_status()
+        assert status == {
+            "v": "0.2",
+            "ts": NOW,
+            "hostname": "blueos",
+            "blueos_version": "1.4.0",
+            "uptime_s": 1234,
+            "wifi": {
+                "ok": True,
+                "state": "connected",
+                "wpa_state": "COMPLETED",
+                "ssid": "BoatNet",
+                "ip_address": "192.168.1.42",
+                "mode": "station",
+                "hotspot_enabled": False,
+                "hotspot_supported": True,
+                "signal": None,
+            },
+            "ethernet": SYSTEM_STATUS["ethernet"],
+            "zerotier": ["10.147.17.5"],
+            "autopilot": SYSTEM_STATUS["autopilot"],
+            "last_cmd": None,
+        }
+        assert list(status) == [
+            "v",
+            "ts",
+            "hostname",
+            "blueos_version",
+            "uptime_s",
+            "wifi",
+            "ethernet",
+            "zerotier",
+            "autopilot",
+            "last_cmd",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_payload_is_compact_and_includes_last_cmd(self, handler: CommandHandler) -> None:
+        await handler.handle(connect_cmd())
+        raw = encode_json(await handler.build_status())
+        assert b" " not in raw
+        assert raw == json.dumps(json.loads(raw), separators=(",", ":")).encode()
+        assert json.loads(raw)["last_cmd"] == ok_result("connect_wifi")
+
+    @pytest.mark.asyncio
+    async def test_wifi_error_is_nested(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        wifi.status = {"ok": False, "error": "Wi-Fi manager unreachable (ConnectionRefusedError)"}
+        status = await handler.build_status()
+        assert status["wifi"]["ok"] is False
+        assert status["wifi"]["error"] == "Wi-Fi manager unreachable (ConnectionRefusedError)"
+        assert status["wifi"]["ssid"] is None
+        assert "error" not in status
+
+    @pytest.mark.asyncio
+    async def test_utf8_ssid(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        ssid = "Barco-\u00e7\u00e3o-\U0001f6a4"
+        wifi.status["ssid"] = ssid
+        assert ssid.encode("utf-8") in encode_json(await handler.build_status())
+
+    @pytest.mark.asyncio
+    async def test_backend_crashes_fall_back(self, handler: CommandHandler, wifi: FakeWifi, system: FakeSystem) -> None:
+        with mock.patch.object(wifi, "get_status", side_effect=RuntimeError("boom")), mock.patch.object(
+            system, "collect", side_effect=OSError("boom")
+        ):
+            status = await handler.build_status()
+        assert status["wifi"]["ok"] is False
+        assert status["wifi"]["error"] == "internal error (RuntimeError)"
+        assert status["hostname"] is None
+        assert status["ethernet"] is None
+        assert status["zerotier"] == []
+        assert status["autopilot"] is None
+
+    @pytest.mark.asyncio
+    async def test_unknown_wifi_keys_are_dropped(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        wifi.status.update(password=WIFI_PASSWORD, hotspot_password=HOTSPOT_PASSWORD, psk="x")
+        raw = encode_json(await handler.build_status()).decode("utf-8")
+        assert_no_secrets(raw)
+        assert "psk" not in raw
+        assert "password" not in raw
+
+    def test_change_key_ignores_volatile_fields(self) -> None:
+        status: Dict[str, Any] = {"v": "0.2", "ts": 1, "uptime_s": 10, "wifi": {"ssid": "A"}}
+        later = dict(status, ts=99, uptime_s=500)
+        assert status_change_key(status) == status_change_key(later)
+        assert status_change_key(status) != status_change_key(dict(status, wifi={"ssid": "B"}))
+
+    @pytest.mark.asyncio
+    async def test_no_secrets_in_payload_or_logs_after_all_commands(
+        self, handler: CommandHandler, logs: LogCapture
+    ) -> None:
+        commands: List[Dict[str, Any]] = [
+            connect_cmd(),
+            connect_cmd(cmd="connect", token="Tok3n"),
+            connect_cmd(password="short1"),
+            connect_cmd(hidden=True),
+            {"cmd": "set_hotspot", "enabled": True},
+            {"cmd": "scan_wifi"},
+            {"cmd": "refresh"},
+        ]
+        for cmd in commands:
+            await handler.handle_raw(encode(cmd))
+            assert_no_secrets(encode_json(await handler.build_status()).decode("utf-8"), "short1")
+            assert_no_secrets(handler.scan_payload().decode("utf-8"), "short1")
+        assert logs.records
+        assert_no_secrets(logs.text, "short1")
 
 
 class TestChunkedWriteBuffer:
     def test_single_packet_json(self) -> None:
         buf = ChunkedWriteBuffer()
-        assert buf.feed(b'{"cmd":"status"}') == [b'{"cmd":"status"}']
+        assert buf.feed(b'{"cmd":"refresh"}') == [b'{"cmd":"refresh"}']
         assert len(buf) == 0
 
     def test_multi_chunk_newline_terminated(self) -> None:
-        msg = encode(
-            {
-                "cmd": "connect",
-                "ssid": "BoatNet",
-                "password": WIFI_PASSWORD,
-                "token": SECRET,
-            }
-        )
+        msg = encode(connect_cmd())
         buf = ChunkedWriteBuffer()
         chunks = [msg[i : i + 20] for i in range(0, len(msg), 20)]
         for chunk in chunks[:-1]:
@@ -330,28 +405,28 @@ class TestChunkedWriteBuffer:
 
     def test_newline_frames_message_that_is_not_yet_valid_json(self) -> None:
         buf = ChunkedWriteBuffer()
-        assert not buf.feed(b'{"cmd":"status",')
+        assert not buf.feed(b'{"cmd":"refresh",')
         assert not buf.feed(b'"x":1')
-        assert buf.feed(b"\n") == [b'{"cmd":"status","x":1']
+        assert buf.feed(b"\n") == [b'{"cmd":"refresh","x":1']
 
     def test_newline_in_last_chunk_and_crlf(self) -> None:
         buf = ChunkedWriteBuffer()
         assert not buf.feed(b'{"cmd":')
-        assert buf.feed(b'"status"}\r\n') == [b'{"cmd":"status"}']
+        assert buf.feed(b'"refresh"}\r\n') == [b'{"cmd":"refresh"}']
 
     def test_multiple_messages_in_one_write(self) -> None:
         buf = ChunkedWriteBuffer()
-        out = buf.feed(b'{"cmd":"status"}\n\n{"cmd":"hotspot","enable":true}\n{"cmd":')
-        assert out == [b'{"cmd":"status"}', b'{"cmd":"hotspot","enable":true}']
-        assert buf.feed(b'"status"}\n') == [b'{"cmd":"status"}']
+        out = buf.feed(b'{"cmd":"refresh"}\n\n{"cmd":"set_hotspot","enabled":true}\n{"cmd":')
+        assert out == [b'{"cmd":"refresh"}', b'{"cmd":"set_hotspot","enabled":true}']
+        assert buf.feed(b'"refresh"}\n') == [b'{"cmd":"refresh"}']
 
     def test_trailing_newline_after_single_packet_json_is_ignored(self) -> None:
         buf = ChunkedWriteBuffer()
-        assert buf.feed(b'{"cmd":"status"}') == [b'{"cmd":"status"}']
+        assert buf.feed(b'{"cmd":"refresh"}') == [b'{"cmd":"refresh"}']
         assert not buf.feed(b"\n")
 
     def test_utf8_split_across_chunks(self) -> None:
-        msg = '{"cmd":"connect","ssid":"\u00e7\u00e3o"}'.encode("utf-8")
+        msg = '{"cmd":"connect_wifi","ssid":"\u00e7\u00e3o"}'.encode("utf-8")
         split = msg.index("\u00e7".encode("utf-8")) + 1
         buf = ChunkedWriteBuffer()
         assert not buf.feed(msg[:split])
@@ -366,10 +441,10 @@ class TestChunkedWriteBuffer:
         with pytest.raises(WriteBufferOverflow):
             buf.feed(b"y" * 200)
         assert len(buf) == 0
-        assert buf.feed(b'{"cmd":"status"}') == [b'{"cmd":"status"}']
+        assert buf.feed(b'{"cmd":"refresh"}') == [b'{"cmd":"refresh"}']
 
     def test_exactly_max_size_is_allowed(self) -> None:
-        body = b'{"cmd":"status","pad":"'
+        body = b'{"cmd":"refresh","pad":"'
         msg = body + b"x" * (4096 - len(body) - 2) + b'"}'
         assert len(msg) == 4096
         assert ChunkedWriteBuffer().feed(msg) == [msg]
@@ -380,14 +455,7 @@ class TestChunkedWriteBuffer:
             ChunkedWriteBuffer().feed(b"x" * 4097)
 
     def test_att_offset_long_write(self) -> None:
-        msg = encode(
-            {
-                "cmd": "connect",
-                "ssid": "BoatNet",
-                "password": WIFI_PASSWORD,
-                "token": SECRET,
-            }
-        )
+        msg = encode(connect_cmd())
         buf = ChunkedWriteBuffer()
         out: List[bytes] = []
         for offset in range(0, len(msg), 18):
@@ -398,19 +466,19 @@ class TestChunkedWriteBuffer:
         buf = ChunkedWriteBuffer()
         buf.feed(b'{"cmd":"xx', 0)
         buf.feed(b'"yy', 7)
-        assert buf.feed(b'"status"}', 7) == [b'{"cmd":"status"}']
+        assert buf.feed(b'"refresh"}', 7) == [b'{"cmd":"refresh"}']
 
     def test_att_offset_relative_to_segment_start(self) -> None:
         buf = ChunkedWriteBuffer()
         buf.feed(b'{"cmd":')
-        assert not buf.feed(b'"sta', 0)
-        assert buf.feed(b'tus"}\n', 4) == [b'{"cmd":"status"}']
+        assert not buf.feed(b'"ref', 0)
+        assert buf.feed(b'resh"}\n', 4) == [b'{"cmd":"refresh"}']
 
     def test_att_offset_gap_rejected(self) -> None:
         buf = ChunkedWriteBuffer()
         buf.feed(b'{"cmd":', 0)
         with pytest.raises(InvalidWriteOffset):
-            buf.feed(b'"status"}', 20)
+            buf.feed(b'"refresh"}', 20)
         assert len(buf) == 0
         with pytest.raises(InvalidWriteOffset):
             buf.feed(b"x", -1)
@@ -418,9 +486,33 @@ class TestChunkedWriteBuffer:
     def test_stale_partial_write_discarded(self) -> None:
         now = [100.0]
         buf = ChunkedWriteBuffer(stale_timeout=10, clock=lambda: now[0])
-        buf.feed(b'{"cmd":"connect","ssid":')
+        buf.feed(b'{"cmd":"connect_wifi","ssid":')
         now[0] += 11
-        assert buf.feed(b'{"cmd":"status"}') == [b'{"cmd":"status"}']
+        assert buf.feed(b'{"cmd":"refresh"}') == [b'{"cmd":"refresh"}']
+
+
+class TestReadOffset:
+    @pytest.mark.parametrize(
+        "options, expected",
+        [
+            ({"offset": Variant("q", 0)}, 0),
+            ({"offset": Variant("q", 22)}, 22),
+            ({"offset": Variant("u", 512), "mtu": Variant("q", 185)}, 512),
+            ({"offset": 7}, 7),
+            ({"offset": "9"}, 9),
+            ({}, 0),
+            ({"mtu": Variant("q", 185)}, 0),
+            ({"offset": Variant("i", -5)}, 0),
+            ({"offset": -1}, 0),
+            ({"offset": Variant("s", "abc")}, 0),
+            ({"offset": None}, 0),
+            ({"offset": [1]}, 0),
+            ({"offset": float("inf")}, 0),
+            ({"offset": float("nan")}, 0),
+        ],
+    )
+    def test_read_offset(self, options: Dict[str, Any], expected: int) -> None:
+        assert read_offset(options) == expected
 
 
 class TestSliceForOffset:
@@ -430,22 +522,22 @@ class TestSliceForOffset:
         assert slice_for_offset(data, 5) == data[5:]
         assert slice_for_offset(data, len(data)) == b""
 
-    @pytest.mark.parametrize("offset", [4, -1])
-    def test_out_of_range(self, offset: int) -> None:
-        with pytest.raises(ValueError):
-            slice_for_offset(b"abc", offset)
+    def test_past_the_end_is_empty(self) -> None:
+        assert slice_for_offset(b"abc", 4) == b""
+        assert slice_for_offset(b"abc", 10_000) == b""
+
+    def test_negative_is_treated_as_zero(self) -> None:
+        assert slice_for_offset(b"abc", -1) == b"abc"
 
     @pytest.mark.asyncio
-    async def test_long_read_reassembles_payload(self) -> None:
-        wifi = FakeWifi()
+    async def test_long_read_reassembles_payload(self, handler: CommandHandler, wifi: FakeWifi) -> None:
         wifi.status["ssid"] = "A-Rather-Long-Network-Name-32b!!"
-        handler = CommandHandler(wifi, SECRET)
-        await handler.handle({"cmd": "hotspot", "enable": True, "token": SECRET})
-        payload = await handler.build_status_payload()
+        await handler.handle({"cmd": "set_hotspot", "enabled": True})
+        payload = encode_json(await handler.build_status())
         mtu_payload = 22
         received = b""
         while True:
-            chunk = slice_for_offset(payload, len(received))[:mtu_payload]
+            chunk = slice_for_offset(payload, read_offset({"offset": Variant("q", len(received))}))[:mtu_payload]
             received += chunk
             if len(chunk) < mtu_payload:
                 break

@@ -1,23 +1,22 @@
 # pylint: disable=redefined-outer-name
 # pylint: disable=unused-argument
-import asyncio
 import json
 import os
-import socket
-from typing import Any, AsyncIterator, Dict, List, Tuple
+from typing import Any, AsyncIterator, Dict, List
 from unittest import mock
 
 import pytest
-from aiohttp import web
 from bluetooth_wifi import wifi_client
 from bluetooth_wifi.protocol import ChunkedWriteBuffer, CommandHandler
-from bluetooth_wifi.wifi_client import DEFAULT_BASE_URL, WifiClient
+from bluetooth_wifi.wifi_client import DEFAULT_BASE_URL, WifiClient, summarize_scan
 from tests.helpers import (
     HOTSPOT_PASSWORD,
-    SECRET,
     WIFI_PASSWORD,
+    FakeSystem,
     LogCapture,
+    MockHttpServer,
     assert_no_secrets,
+    unused_port,
 )
 
 STATUS_RESPONSE = {
@@ -35,90 +34,54 @@ STATUS_RESPONSE = {
     "password": WIFI_PASSWORD,
 }
 HOTSPOT_RESPONSE = {"supported": True, "enabled": False, "password": HOTSPOT_PASSWORD}
-
-
-class MockWifiManager:
-    """Minimal stand-in for the BlueOS Wi-Fi Manager on 127.0.0.1:<random>."""
-
-    def __init__(self) -> None:
-        self.requests: List[Dict[str, Any]] = []
-        self.routes: Dict[Tuple[str, str], Tuple[int, Any, float]] = {}
-        self._runner: web.AppRunner
-
-    async def _handle(self, request: web.Request) -> web.Response:
-        self.requests.append(
-            {
-                "method": request.method,
-                "path": request.path,
-                "query": {key: request.query.getall(key) for key in request.query},
-                "body": await request.read(),
-                "content_type": request.headers.get("Content-Type"),
-            }
-        )
-        status, body, delay = self.routes.get((request.method, request.path), (404, {"detail": "Not Found"}, 0))
-        if delay:
-            await asyncio.sleep(delay)
-        payload = body if isinstance(body, bytes) else json.dumps(body).encode()
-        return web.Response(status=status, body=payload, content_type="application/json")
-
-    async def start(self) -> None:
-        app = web.Application()
-        app.router.add_route("*", "/{tail:.*}", self._handle)
-        self._runner = web.AppRunner(app, shutdown_timeout=0.1)
-        await self._runner.setup()
-        site = web.TCPSite(self._runner, "127.0.0.1", 0)
-        await site.start()
-        self.port = self._runner.addresses[0][1]
-
-    async def stop(self) -> None:
-        await self._runner.cleanup()
-
-    @property
-    def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/v1.0"
-
-    def set_route(  # pylint: disable=too-many-arguments
-        self,
-        method: str,
-        path: str,
-        status: int = 200,
-        body: Any = None,
-        delay: float = 0,
-    ) -> None:
-        self.routes[(method, "/v1.0" + path)] = (
-            status,
-            {} if body is None else body,
-            delay,
-        )
-
-    def requests_for(self, method: str, path: str) -> List[Dict[str, Any]]:
-        return [r for r in self.requests if r["method"] == method and r["path"] == "/v1.0" + path]
-
-
-def unused_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port: int = sock.getsockname()[1]
-        return port
+SCAN_RESPONSE = [
+    {"ssid": "MarinaGuest", "bssid": "aa:00:00:00:00:01", "flags": "[ESS]", "frequency": 2412, "signallevel": -71},
+    {
+        "ssid": "BoatNet",
+        "bssid": "aa:00:00:00:00:02",
+        "flags": "[WPA2-PSK-CCMP][ESS]",
+        "frequency": 5180,
+        "signallevel": -60,
+    },
+    {
+        "ssid": "BoatNet",
+        "bssid": "aa:00:00:00:00:03",
+        "flags": "[WPA2-PSK-CCMP][ESS]",
+        "frequency": 2437,
+        "signallevel": -42,
+    },
+    {
+        "ssid": None,
+        "bssid": "aa:00:00:00:00:04",
+        "flags": "[WPA2-PSK-CCMP][ESS]",
+        "frequency": 2437,
+        "signallevel": -30,
+    },
+]
 
 
 @pytest.fixture
-async def server() -> AsyncIterator[MockWifiManager]:
-    manager = MockWifiManager()
+async def server() -> AsyncIterator[MockHttpServer]:
+    manager = MockHttpServer()
     await manager.start()
     manager.set_route("GET", "/status", body=STATUS_RESPONSE)
     manager.set_route("GET", "/hotspot_extended_status", body=HOTSPOT_RESPONSE)
     manager.set_route("POST", "/connect")
     manager.set_route("POST", "/hotspot")
+    manager.set_route("GET", "/scan", body=SCAN_RESPONSE)
     yield manager
     await manager.stop()
 
 
 @pytest.fixture
-async def client(server: MockWifiManager) -> AsyncIterator[WifiClient]:
-    wifi = WifiClient(server.base_url, status_timeout=2, action_timeout=2)
+async def client(server: MockHttpServer) -> AsyncIterator[WifiClient]:
+    wifi = WifiClient(server.base_url, status_timeout=2, action_timeout=2, scan_timeout=2)
     yield wifi
     await wifi.close()
+
+
+def scanned(ssid: Any, signallevel: Any, flags: str = "[WPA2-PSK-CCMP][ESS]", bssid: str = "aa:bb:cc:dd:ee:01") -> Any:
+    return {"ssid": ssid, "bssid": bssid, "flags": flags, "frequency": 2437, "signallevel": signallevel}
 
 
 class TestConfig:
@@ -139,23 +102,43 @@ class TestConfig:
         client = WifiClient("http://h/x")
         assert client.status_timeout == 5.0
         assert client.action_timeout == 15.0
+        assert client.scan_timeout == 20.0
 
 
 class TestStatus:
     @pytest.mark.asyncio
-    async def test_status_aggregates_both_endpoints(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_status_aggregates_both_endpoints(self, server: MockHttpServer, client: WifiClient) -> None:
         assert await client.get_status() == {
             "ok": True,
-            "ssid": "BoatNet",
-            "wpa_state": "COMPLETED",
             "state": "connected",
+            "wpa_state": "COMPLETED",
+            "ssid": "BoatNet",
             "ip_address": "192.168.1.42",
             "mode": "station",
-            "hotspot_supported": True,
             "hotspot_enabled": False,
+            "hotspot_supported": True,
+            "signal": None,
         }
         assert len(server.requests_for("GET", "/status")) == 1
         assert len(server.requests_for("GET", "/hotspot_extended_status")) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra, expected",
+        [
+            ({"signal": -55}, -55),
+            ({"signallevel": "-61"}, -61),
+            ({"signal": "-48", "signallevel": -70}, -48),
+            ({"signal": "strong"}, None),
+            ({"signal": True}, None),
+            ({"signal": 1.5}, None),
+        ],
+    )
+    async def test_signal_is_reported_when_available(
+        self, server: MockHttpServer, client: WifiClient, extra: Dict[str, Any], expected: Any
+    ) -> None:
+        server.set_route("GET", "/status", body={**STATUS_RESPONSE, **extra})
+        assert (await client.get_status())["signal"] == expected
 
     @pytest.mark.asyncio
     async def test_status_never_contains_passwords(self, client: WifiClient) -> None:
@@ -165,7 +148,7 @@ class TestStatus:
         assert "psk" not in status
 
     @pytest.mark.asyncio
-    async def test_backend_state_field_is_preferred(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_backend_state_field_is_preferred(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route(
             "GET",
             "/status",
@@ -184,13 +167,13 @@ class TestStatus:
         ],
     )
     async def test_wpa_state_mapping(
-        self, server: MockWifiManager, client: WifiClient, wpa_state: str, expected: str
+        self, server: MockHttpServer, client: WifiClient, wpa_state: str, expected: str
     ) -> None:
         server.set_route("GET", "/status", body={"wpa_state": wpa_state})
         assert (await client.get_status())["state"] == expected
 
     @pytest.mark.asyncio
-    async def test_disconnected_status_has_null_fields(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_disconnected_status_has_null_fields(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("GET", "/status", body={"wpa_state": "DISCONNECTED"})
         status = await client.get_status()
         assert status["ok"]
@@ -198,9 +181,7 @@ class TestStatus:
         assert status["ip_address"] is None
 
     @pytest.mark.asyncio
-    async def test_hotspot_endpoint_failure_keeps_wifi_status(
-        self, server: MockWifiManager, client: WifiClient
-    ) -> None:
+    async def test_hotspot_endpoint_failure_keeps_wifi_status(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("GET", "/hotspot_extended_status", status=500, body={"detail": "boom"})
         status = await client.get_status()
         assert status["ok"]
@@ -209,7 +190,7 @@ class TestStatus:
         assert status["hotspot_enabled"] is None
 
     @pytest.mark.asyncio
-    async def test_status_http_error(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_status_http_error(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("GET", "/status", status=500, body={"detail": "wpa_supplicant not running"})
         status = await client.get_status()
         assert not status["ok"]
@@ -227,7 +208,7 @@ class TestStatus:
         assert status["ssid"] is None
 
     @pytest.mark.asyncio
-    async def test_status_timeout(self, server: MockWifiManager) -> None:
+    async def test_status_timeout(self, server: MockHttpServer) -> None:
         server.set_route("GET", "/status", body=STATUS_RESPONSE, delay=1.0)
         client = WifiClient(server.base_url, status_timeout=0.2)
         status = await client.get_status()
@@ -236,7 +217,7 @@ class TestStatus:
         assert "timed out" in status["error"]
 
     @pytest.mark.asyncio
-    async def test_non_json_status_body(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_non_json_status_body(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("GET", "/status", body=b"not json")
         status = await client.get_status()
         assert status["ok"]
@@ -245,7 +226,7 @@ class TestStatus:
 
 class TestActions:
     @pytest.mark.asyncio
-    async def test_connect(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_connect(self, server: MockHttpServer, client: WifiClient) -> None:
         result = await client.connect("BoatNet", WIFI_PASSWORD)
         assert result["ok"]
         (req,) = server.requests_for("POST", "/connect")
@@ -255,7 +236,7 @@ class TestActions:
         assert_no_secrets(json.dumps(result))
 
     @pytest.mark.asyncio
-    async def test_connect_hidden(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_connect_hidden(self, server: MockHttpServer, client: WifiClient) -> None:
         assert (await client.connect("HiddenNet", WIFI_PASSWORD, hidden=True))["ok"]
         (req,) = server.requests_for("POST", "/connect")
         assert req["query"] == {"hidden": ["true"]}
@@ -265,14 +246,14 @@ class TestActions:
         }
 
     @pytest.mark.asyncio
-    async def test_connect_open_network(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_connect_open_network(self, server: MockHttpServer, client: WifiClient) -> None:
         assert (await client.connect("OpenNet", ""))["ok"]
         (req,) = server.requests_for("POST", "/connect")
         assert json.loads(req["body"]) == {"ssid": "OpenNet", "password": ""}
 
     @pytest.mark.asyncio
     async def test_connect_http_error_redacts_echoed_password(
-        self, server: MockWifiManager, client: WifiClient, logs: LogCapture
+        self, server: MockHttpServer, client: WifiClient, logs: LogCapture
     ) -> None:
         server.set_route(
             "POST",
@@ -288,7 +269,7 @@ class TestActions:
 
     @pytest.mark.asyncio
     async def test_connect_validation_error_body_not_echoed(
-        self, server: MockWifiManager, client: WifiClient, logs: LogCapture
+        self, server: MockHttpServer, client: WifiClient, logs: LogCapture
     ) -> None:
         # FastAPI 422 responses echo the request body (including the password).
         body = {
@@ -307,7 +288,7 @@ class TestActions:
         assert_no_secrets(logs.text)
 
     @pytest.mark.asyncio
-    async def test_connect_timeout(self, server: MockWifiManager) -> None:
+    async def test_connect_timeout(self, server: MockHttpServer) -> None:
         server.set_route("POST", "/connect", delay=1.0)
         client = WifiClient(server.base_url, action_timeout=0.2)
         result = await client.connect("BoatNet", WIFI_PASSWORD)
@@ -326,48 +307,166 @@ class TestActions:
         assert_no_secrets(result["message"])
 
     @pytest.mark.asyncio
-    async def test_hotspot_enable(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_hotspot_enable(self, server: MockHttpServer, client: WifiClient) -> None:
         assert (await client.set_hotspot(True))["ok"]
         (req,) = server.requests_for("POST", "/hotspot")
         assert req["query"] == {"enable": ["true"]}
         assert req["body"] == b""
 
     @pytest.mark.asyncio
-    async def test_hotspot_disable(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_hotspot_disable(self, server: MockHttpServer, client: WifiClient) -> None:
         assert (await client.set_hotspot(False))["ok"]
         (req,) = server.requests_for("POST", "/hotspot")
         assert req["query"] == {"enable": ["false"]}
 
     @pytest.mark.asyncio
-    async def test_hotspot_error(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_hotspot_error(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("POST", "/hotspot", status=500, body={"detail": "hotspot not supported"})
         result = await client.set_hotspot(True)
         assert not result["ok"]
         assert "hotspot not supported" in result["message"]
 
     @pytest.mark.asyncio
-    async def test_long_error_detail_is_truncated(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_long_error_detail_is_truncated(self, server: MockHttpServer, client: WifiClient) -> None:
         server.set_route("POST", "/hotspot", status=500, body={"detail": "x" * 1000})
         assert len((await client.set_hotspot(True))["message"]) < 250
 
     @pytest.mark.asyncio
-    async def test_session_is_reused(self, server: MockWifiManager, client: WifiClient) -> None:
+    async def test_session_is_reused(self, server: MockHttpServer, client: WifiClient) -> None:
         await client.get_status()
         session = client._session
         await client.set_hotspot(True)
         assert client._session is session
 
 
+class TestScan:
+    @pytest.mark.asyncio
+    async def test_scan(self, server: MockHttpServer, client: WifiClient) -> None:
+        assert await client.scan() == {
+            "ok": True,
+            "message": "found 2 networks",
+            "networks": [
+                {"ssid": "BoatNet", "signal": -42, "secured": True},
+                {"ssid": "MarinaGuest", "signal": -71, "secured": False},
+            ],
+        }
+        (req,) = server.requests_for("GET", "/scan")
+        assert req["body"] == b""
+
+    @pytest.mark.asyncio
+    async def test_scan_busy(self, server: MockHttpServer, client: WifiClient) -> None:
+        server.set_route("GET", "/scan", status=425, body={"detail": "Busy"})
+        assert await client.scan() == {"ok": False, "message": "scan busy, retry", "networks": []}
+
+    @pytest.mark.asyncio
+    async def test_scan_http_error(self, server: MockHttpServer, client: WifiClient) -> None:
+        server.set_route("GET", "/scan", status=500, body={"detail": "wpa_supplicant not running"})
+        result = await client.scan()
+        assert not result["ok"]
+        assert result["message"] == "scan failed: HTTP 500 from /scan: wpa_supplicant not running"
+
+    @pytest.mark.asyncio
+    async def test_scan_unexpected_body(self, server: MockHttpServer, client: WifiClient) -> None:
+        server.set_route("GET", "/scan", body={"networks": []})
+        assert await client.scan() == {"ok": False, "message": "scan failed: unexpected response", "networks": []}
+
+    @pytest.mark.asyncio
+    async def test_scan_uses_its_own_longer_timeout(self, server: MockHttpServer) -> None:
+        server.set_route("GET", "/scan", body=SCAN_RESPONSE, delay=0.5)
+        client = WifiClient(server.base_url, status_timeout=0.1, action_timeout=0.1, scan_timeout=2)
+        assert (await client.scan())["ok"]
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_scan_timeout(self, server: MockHttpServer) -> None:
+        server.set_route("GET", "/scan", body=SCAN_RESPONSE, delay=1.0)
+        client = WifiClient(server.base_url, scan_timeout=0.2)
+        result = await client.scan()
+        await client.close()
+        assert not result["ok"]
+        assert "timed out" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_scan_unreachable(self) -> None:
+        client = WifiClient(f"http://127.0.0.1:{unused_port()}/v1.0")
+        result = await client.scan()
+        await client.close()
+        assert not result["ok"]
+        assert "unreachable" in result["message"]
+
+
+class TestSummarizeScan:
+    def test_skips_hidden_and_invalid_entries(self) -> None:
+        entries = [
+            scanned(None, -30),
+            scanned("", -31),
+            scanned(5, -32),
+            scanned("NoSignal", None),
+            scanned("BadSignal", "loud"),
+            scanned("BoolSignal", True),
+            "not a dict",
+            scanned("Good", -50),
+        ]
+        assert summarize_scan(entries) == [{"ssid": "Good", "signal": -50, "secured": True}]
+
+    @pytest.mark.parametrize("entries", [None, {}, "x", 5])
+    def test_non_list_is_empty(self, entries: Any) -> None:
+        assert summarize_scan(entries) == []
+
+    def test_deduplicates_keeping_the_strongest(self) -> None:
+        entries = [
+            scanned("Boat", -80, flags="[ESS]", bssid="01"),
+            scanned("Boat", -45, bssid="02"),
+            scanned("Boat", -60, flags="[ESS]", bssid="03"),
+        ]
+        assert summarize_scan(entries) == [{"ssid": "Boat", "signal": -45, "secured": True}]
+
+    def test_sorted_strongest_first_and_capped(self) -> None:
+        entries = [scanned(f"net{level}", -level) for level in range(90, 30, -2)]
+        networks = summarize_scan(entries)
+        assert len(networks) == wifi_client.MAX_SCAN_NETWORKS == 15
+        assert [network["signal"] for network in networks] == list(range(-32, -62, -2))
+        assert networks[0]["ssid"] == "net32"
+
+    @pytest.mark.parametrize(
+        "flags, secured",
+        [
+            ("[WPA2-PSK-CCMP][ESS]", True),
+            ("[WPA-PSK-TKIP][WPA2-PSK-CCMP][WPS][ESS]", True),
+            ("[WEP][ESS]", True),
+            ("[RSN-SAE-CCMP][ESS]", True),
+            ("[WPA2-EAP-CCMP][ESS]", True),
+            ("[ESS]", False),
+            ("[IBSS]", False),
+            ("[WPS][ESS]", False),
+            ("", False),
+        ],
+    )
+    def test_secured_flag(self, flags: str, secured: bool) -> None:
+        assert summarize_scan([scanned("Net", -50, flags=flags)])[0]["secured"] is secured
+
+    def test_missing_flags_is_open(self) -> None:
+        entry = {"ssid": "Net", "bssid": "01", "frequency": 2412, "signallevel": -50}
+        assert summarize_scan([entry]) == [{"ssid": "Net", "signal": -50, "secured": False}]
+
+    def test_payload_is_bounded(self) -> None:
+        entries = [scanned(f"{'x' * 28}{index:04d}", -40 - index) for index in range(60)]
+        networks = summarize_scan(entries)
+        payload = json.dumps({"ok": True, "networks": networks, "ts": 1766000000}, separators=(",", ":"))
+        assert len(networks) == 15
+        assert len(payload) < 1200
+
+
 @pytest.mark.asyncio
-async def test_end_to_end_chunks_to_mock_server(server: MockWifiManager, client: WifiClient) -> None:
-    handler = CommandHandler(client, SECRET)
+async def test_end_to_end_chunks_to_mock_server(server: MockHttpServer, client: WifiClient) -> None:
+    handler = CommandHandler(client, FakeSystem())
     msg = json.dumps(
         {
             "cmd": "connect",
             "ssid": "BoatNet",
             "password": WIFI_PASSWORD,
             "hidden": True,
-            "token": SECRET,
+            "token": "ignored",
         }
     ).encode()
     buf = ChunkedWriteBuffer()
@@ -381,3 +480,20 @@ async def test_end_to_end_chunks_to_mock_server(server: MockWifiManager, client:
     body = json.loads(req["body"])
     assert body == {"ssid": "BoatNet", "password": WIFI_PASSWORD}
     assert "token" not in body
+
+
+@pytest.mark.asyncio
+async def test_end_to_end_scan_to_mock_server(server: MockHttpServer, client: WifiClient) -> None:
+    handler = CommandHandler(client, FakeSystem(), clock=lambda: 1766000000)
+    assert (await handler.handle_raw(b'{"cmd":"scan_wifi"}'))["ok"]
+    assert json.loads(handler.scan_payload()) == {
+        "ok": True,
+        "networks": [
+            {"ssid": "BoatNet", "signal": -42, "secured": True},
+            {"ssid": "MarinaGuest", "signal": -71, "secured": False},
+        ],
+        "ts": 1766000000,
+    }
+    status = await handler.build_status()
+    assert status["wifi"]["ssid"] == "BoatNet"
+    assert_no_secrets(json.dumps(status))

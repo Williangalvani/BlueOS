@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import aiohttp
 from loguru import logger
@@ -11,18 +11,23 @@ ENV_BASE_URL = "BLUEOS_WIFI_URL"
 
 STATUS_TIMEOUT_S = 5.0
 ACTION_TIMEOUT_S = 15.0
+SCAN_TIMEOUT_S = 20.0
 
+HTTP_TOO_EARLY = 425
 MAX_ERROR_DETAIL_CHARS = 160
+MAX_SCAN_NETWORKS = 15
+SECURED_FLAG_MARKERS = ("WPA", "WEP", "PSK", "SAE", "EAP")
 
 STATUS_KEYS = (
     "ok",
-    "ssid",
-    "wpa_state",
     "state",
+    "wpa_state",
+    "ssid",
     "ip_address",
     "mode",
-    "hotspot_supported",
     "hotspot_enabled",
+    "hotspot_supported",
+    "signal",
 )
 
 _WPA_STATE_TO_STATE = {
@@ -41,6 +46,10 @@ _WPA_STATE_TO_STATE = {
 
 class WifiClientError(Exception):
     """Raised internally when a Wi-Fi Manager request fails."""
+
+    def __init__(self, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def _redact(message: str, secrets: Iterable[Optional[str]]) -> str:
@@ -62,6 +71,43 @@ def _str_or_none(value: Any) -> Optional[str]:
 
 def _bool_or_none(value: Any) -> Optional[bool]:
     return value if isinstance(value, bool) else None
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def summarize_scan(entries: Any) -> List[Dict[str, Any]]:
+    """Turn Wi-Fi Manager scan results into the strongest ``MAX_SCAN_NETWORKS`` networks, one per SSID."""
+    strongest: Dict[str, Dict[str, Any]] = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        ssid = entry.get("ssid")
+        signal = _int_or_none(entry.get("signallevel"))
+        if not isinstance(ssid, str) or not ssid or signal is None:
+            continue
+        if ssid in strongest and strongest[ssid]["signal"] >= signal:
+            continue
+        flags = entry.get("flags")
+        if not isinstance(flags, str):
+            flags = ""
+        strongest[ssid] = {
+            "ssid": ssid,
+            "signal": signal,
+            "secured": any(marker in flags for marker in SECURED_FLAG_MARKERS),
+        }
+    networks = sorted(strongest.values(), key=lambda network: int(network["signal"]), reverse=True)
+    return networks[:MAX_SCAN_NETWORKS]
 
 
 def _error_detail(raw: bytes) -> str:
@@ -95,11 +141,13 @@ class WifiClient:
         base_url: Optional[str] = None,
         status_timeout: float = STATUS_TIMEOUT_S,
         action_timeout: float = ACTION_TIMEOUT_S,
+        scan_timeout: float = SCAN_TIMEOUT_S,
     ) -> None:
         url = base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL
         self.base_url = url.rstrip("/")
         self.status_timeout = status_timeout
         self.action_timeout = action_timeout
+        self.scan_timeout = scan_timeout
         self._session: Optional[aiohttp.ClientSession] = None
 
     async def close(self) -> None:
@@ -142,7 +190,7 @@ class WifiClient:
         if status >= 400:
             detail = _error_detail(raw)
             suffix = f": {detail}" if detail else ""
-            raise WifiClientError(f"HTTP {status} from {path}{suffix}")
+            raise WifiClientError(f"HTTP {status} from {path}{suffix}", status)
         if not raw.strip():
             return None
         try:
@@ -176,6 +224,7 @@ class WifiClient:
             state=state,
             ip_address=_str_or_none(status.get("ip_address")),
             mode=_str_or_none(status.get("mode")),
+            signal=_int_or_none(status.get("signal", status.get("signallevel"))),
         )
 
         try:
@@ -223,3 +272,18 @@ class WifiClient:
             return {"ok": False, "message": f"hotspot {action} failed: {error}"}
         logger.info(f"Hotspot {action} request accepted")
         return {"ok": True, "message": f"hotspot {action} request accepted"}
+
+    async def scan(self) -> Dict[str, Any]:
+        """Scan for Wi-Fi networks. Returns {"ok", "message", "networks"}."""
+        try:
+            entries = await self._request("GET", "/scan", self.scan_timeout)
+        except WifiClientError as error:
+            message = "scan busy, retry" if error.status == HTTP_TOO_EARLY else f"scan failed: {error}"
+            logger.warning(f"Wi-Fi scan failed: {error}")
+            return {"ok": False, "message": message, "networks": []}
+        if not isinstance(entries, list):
+            logger.warning("Wi-Fi scan returned an unexpected response")
+            return {"ok": False, "message": "scan failed: unexpected response", "networks": []}
+        networks = summarize_scan(entries)
+        logger.info(f"Wi-Fi scan found {len(networks)} networks ({len(entries)} results)")
+        return {"ok": True, "message": f"found {len(networks)} networks", "networks": networks}

@@ -1,30 +1,38 @@
 import asyncio
-import hmac
 import json
 import time
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol
 
 from loguru import logger
+
+PROTOCOL_VERSION = "0.2"
 
 SERVICE_UUID = "7b4e0001-3c91-4d8a-9b2f-6a1e5c8d0000"
 STATUS_CHAR_UUID = "7b4e0002-3c91-4d8a-9b2f-6a1e5c8d0000"
 COMMAND_CHAR_UUID = "7b4e0003-3c91-4d8a-9b2f-6a1e5c8d0000"
+SCAN_CHAR_UUID = "7b4e0004-3c91-4d8a-9b2f-6a1e5c8d0000"
 
 MAX_WRITE_BUFFER = 4096
 DEFAULT_STALE_TIMEOUT_S = 10.0
 
-MUTATING_COMMANDS = ("connect", "hotspot")
-STATUS_PAYLOAD_KEYS = (
+COMMAND_ALIASES = {
+    "connect": "connect_wifi",
+    "hotspot": "set_hotspot",
+    "status": "refresh",
+}
+WIFI_STATUS_KEYS = (
     "ok",
-    "ssid",
-    "wpa_state",
     "state",
+    "wpa_state",
+    "ssid",
     "ip_address",
     "mode",
-    "hotspot_supported",
     "hotspot_enabled",
-    "error",
+    "hotspot_supported",
+    "signal",
 )
+# These change on every refresh, so on their own they must not trigger a notification.
+VOLATILE_STATUS_KEYS = ("ts", "uptime_s")
 MAX_SSID_BYTES = 32
 MAX_CMD_NAME_CHARS = 32
 
@@ -37,6 +45,14 @@ class WifiBackend(Protocol):
         ...
 
     async def set_hotspot(self, enable: bool) -> Dict[str, Any]:
+        ...
+
+    async def scan(self) -> Dict[str, Any]:
+        ...
+
+
+class SystemBackend(Protocol):
+    async def collect(self) -> Dict[str, Any]:
         ...
 
 
@@ -148,30 +164,67 @@ def _is_json_object(data: bytes) -> bool:
         return False
 
 
+def read_offset(options: Mapping[str, Any]) -> int:
+    """Return the offset of a ReadValue call; missing, invalid or negative offsets mean 0.
+
+    Option values usually arrive wrapped in a variant, whose payload is its ``value`` attribute.
+    """
+    raw = options.get("offset", 0)
+    raw = getattr(raw, "value", raw)
+    try:
+        offset = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(offset, 0)
+
+
 def slice_for_offset(data: bytes, offset: int) -> bytes:
-    """Return the part of ``data`` a Read Blob request at ``offset`` expects."""
-    if offset < 0 or offset > len(data):
-        raise ValueError(f"read offset {offset} out of range (value is {len(data)} bytes)")
-    return bytes(data[offset:])
+    """Return the part of ``data`` a Read Blob request at ``offset`` expects (empty past the end)."""
+    return bytes(data[max(offset, 0) :])
+
+
+def encode_json(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def status_change_key(status: Dict[str, Any]) -> bytes:
+    """Encode ``status`` without the fields that change on every refresh."""
+    return encode_json({key: value for key, value in status.items() if key not in VOLATILE_STATUS_KEYS})
+
+
+def summarize_wifi(status: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep only the known, password-free Wi-Fi fields."""
+    wifi = {key: status.get(key) for key in WIFI_STATUS_KEYS}
+    wifi["ok"] = bool(status.get("ok"))
+    if status.get("error"):
+        wifi["error"] = str(status["error"])
+    return wifi
 
 
 class CommandHandler:
-    """Validates, authenticates and executes JSON commands."""
+    """Validates and executes JSON commands and builds the status and scan payloads."""
 
-    def __init__(self, wifi: WifiBackend, secret: str) -> None:
-        if not secret:
-            raise ValueError("a shared secret is required")
+    def __init__(self, wifi: WifiBackend, system: SystemBackend, clock: Callable[[], float] = time.time) -> None:
         self._wifi = wifi
-        self._secret = secret
+        self._system = system
+        self._clock = clock
         self._busy = asyncio.Lock()
         self._last_cmd: Optional[Dict[str, Any]] = None
+        self._scan: Dict[str, Any] = {"ok": True, "networks": [], "ts": None}
+
+    def _now(self) -> int:
+        return int(self._clock())
 
     @property
     def last_cmd(self) -> Optional[Dict[str, Any]]:
         return dict(self._last_cmd) if self._last_cmd else None
 
-    def record_result(self, cmd: Optional[str], ok: bool, message: str) -> Dict[str, Any]:
-        self._last_cmd = {"cmd": cmd, "ok": bool(ok), "message": message}
+    @property
+    def scan_result(self) -> Dict[str, Any]:
+        return dict(self._scan)
+
+    def record_result(self, cmd: Optional[str], ok: bool, error: Optional[str]) -> Dict[str, Any]:
+        self._last_cmd = {"ok": bool(ok), "cmd": cmd, "error": error, "ts": self._now()}
         return dict(self._last_cmd)
 
     async def handle_raw(self, data: bytes) -> Dict[str, Any]:
@@ -191,29 +244,23 @@ class CommandHandler:
         if not isinstance(cmd, str) or not cmd:
             return self._reject(None, "missing or invalid 'cmd'")
         cmd = cmd[:MAX_CMD_NAME_CHARS]
+        cmd = COMMAND_ALIASES.get(cmd, cmd)
 
-        if cmd == "status":
+        if cmd == "refresh":
             # Read-only: deliberately keeps last_cmd so the outcome of the
-            # previous connect/hotspot command stays visible.
+            # previous command stays visible.
             logger.info("Status refresh requested")
-            return {"cmd": "status", "ok": True, "message": "status refreshed"}
+            return {"ok": True, "cmd": cmd, "error": None, "ts": self._now()}
 
-        rejection = self._check_mutating_command(cmd, command)
+        validate = VALIDATORS.get(cmd)
+        rejection = f"unknown command {cmd!r}" if validate is None else validate(command)
+        if not rejection and self._busy.locked():
+            rejection = "another command is in progress"
         if rejection:
             return self._reject(cmd, rejection)
-        if self._busy.locked():
-            return self._reject(cmd, "another command is in progress")
         async with self._busy:
             try:
-                if cmd == "connect":
-                    ssid = command["ssid"]
-                    hidden = command.get("hidden", False)
-                    logger.info(f"Executing connect to {ssid!r} (hidden={hidden})")
-                    outcome = await self._wifi.connect(ssid, command.get("password", ""), hidden=hidden)
-                else:
-                    enable = command["enable"]
-                    logger.info(f"Executing hotspot enable={enable}")
-                    outcome = await self._wifi.set_hotspot(enable)
+                outcome = await self._execute(cmd, command)
             except Exception as error:
                 logger.error(f"{cmd} command crashed: {error.__class__.__name__}")
                 outcome = {
@@ -223,37 +270,62 @@ class CommandHandler:
 
         ok = bool(outcome.get("ok"))
         message = str(outcome.get("message", ""))
+        if cmd == "scan_wifi":
+            self._store_scan(outcome, message)
         logger.info(f"{cmd} command finished: ok={ok} message={message}")
-        return self.record_result(cmd, ok, message)
+        return self.record_result(cmd, ok, None if ok else message or "failed")
 
-    def _check_mutating_command(self, cmd: str, command: Dict[str, Any]) -> Optional[str]:
-        if cmd not in MUTATING_COMMANDS:
-            return f"unknown command {cmd!r}"
-        # Authentication comes first so unauthenticated clients learn nothing from validation errors.
-        return self._check_token(command) or (
-            _validate_connect(command) if cmd == "connect" else _validate_hotspot(command)
-        )
+    async def _execute(self, cmd: str, command: Dict[str, Any]) -> Dict[str, Any]:
+        if cmd == "connect_wifi":
+            ssid = command["ssid"]
+            hidden = command.get("hidden", False)
+            logger.info(f"Executing connect to {ssid!r} (hidden={hidden})")
+            return await self._wifi.connect(ssid, command.get("password", ""), hidden=hidden)
+        if cmd == "set_hotspot":
+            enabled = _hotspot_enabled(command)
+            logger.info(f"Executing hotspot enabled={enabled}")
+            return await self._wifi.set_hotspot(enabled)
+        logger.info("Executing Wi-Fi scan")
+        return await self._wifi.scan()
 
-    def _check_token(self, command: Dict[str, Any]) -> Optional[str]:
-        token = command.get("token")
-        if token is None or token == "":
-            return "authentication required: missing token"
-        if not isinstance(token, str) or not hmac.compare_digest(token.encode("utf-8"), self._secret.encode("utf-8")):
-            return "authentication failed: invalid token"
-        return None
+    def _store_scan(self, outcome: Dict[str, Any], message: str) -> None:
+        if outcome.get("ok"):
+            networks = outcome.get("networks")
+            self._scan = {
+                "ok": True,
+                "networks": list(networks) if isinstance(networks, list) else [],
+                "ts": self._now(),
+            }
+        else:
+            self._scan = {"ok": False, "error": message or "scan failed", "networks": [], "ts": self._now()}
 
     def _reject(self, cmd: Optional[str], message: str) -> Dict[str, Any]:
         logger.warning(f"Rejected {cmd or 'unparseable'} command: {message}")
         return self.record_result(cmd, False, message)
 
-    def encode_status_payload(self, status: Dict[str, Any]) -> bytes:
-        """Return compact UTF-8 JSON for the status characteristic."""
-        payload = {key: status[key] for key in STATUS_PAYLOAD_KEYS if key in status}
-        payload["last_cmd"] = self.last_cmd
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    async def build_status(self) -> Dict[str, Any]:
+        wifi, system = await asyncio.gather(self._wifi.get_status(), self._system.collect(), return_exceptions=True)
+        if isinstance(wifi, BaseException):
+            logger.error(f"Wi-Fi status crashed: {wifi.__class__.__name__}")
+            wifi = {"ok": False, "error": f"internal error ({wifi.__class__.__name__})"}
+        if isinstance(system, BaseException):
+            logger.error(f"System status crashed: {system.__class__.__name__}")
+            system = {}
+        return {
+            "v": PROTOCOL_VERSION,
+            "ts": self._now(),
+            "hostname": system.get("hostname"),
+            "blueos_version": system.get("blueos_version"),
+            "uptime_s": system.get("uptime_s"),
+            "wifi": summarize_wifi(wifi),
+            "ethernet": system.get("ethernet"),
+            "zerotier": system.get("zerotier", []),
+            "autopilot": system.get("autopilot"),
+            "last_cmd": self.last_cmd,
+        }
 
-    async def build_status_payload(self) -> bytes:
-        return self.encode_status_payload(await self._wifi.get_status())
+    def scan_payload(self) -> bytes:
+        return encode_json(self._scan)
 
 
 def _validate_connect(command: Dict[str, Any]) -> Optional[str]:
@@ -272,7 +344,23 @@ def _validate_connect(command: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _hotspot_enabled(command: Dict[str, Any]) -> Any:
+    # "enable" is the v0.1 field name.
+    return command.get("enabled", command.get("enable"))
+
+
 def _validate_hotspot(command: Dict[str, Any]) -> Optional[str]:
-    if not isinstance(command.get("enable"), bool):
-        return "'enable' must be true or false"
+    if not isinstance(_hotspot_enabled(command), bool):
+        return "'enabled' must be true or false"
     return None
+
+
+def _validate_scan(_command: Dict[str, Any]) -> Optional[str]:
+    return None
+
+
+VALIDATORS: Dict[str, Callable[[Dict[str, Any]], Optional[str]]] = {
+    "connect_wifi": _validate_connect,
+    "set_hotspot": _validate_hotspot,
+    "scan_wifi": _validate_scan,
+}

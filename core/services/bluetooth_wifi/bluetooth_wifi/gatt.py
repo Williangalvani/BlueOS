@@ -1,16 +1,30 @@
 import asyncio
 import time
-from typing import TYPE_CHECKING, Any, Coroutine, Dict, List, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Coroutine,
+    Dict,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 from bluetooth_wifi.protocol import (
     COMMAND_CHAR_UUID,
+    SCAN_CHAR_UUID,
     SERVICE_UUID,
     STATUS_CHAR_UUID,
     ChunkedWriteBuffer,
     CommandHandler,
     InvalidWriteOffset,
     WriteBufferOverflow,
+    encode_json,
+    read_offset,
     slice_for_offset,
+    status_change_key,
 )
 from dbus_next.aio.message_bus import MessageBus
 from dbus_next.constants import PropertyAccess
@@ -35,11 +49,12 @@ APP_PATH = "/org/blueos/bluetooth_wifi/gatt"
 SERVICE_PATH = f"{APP_PATH}/service0"
 STATUS_CHAR_PATH = f"{SERVICE_PATH}/char0"
 COMMAND_CHAR_PATH = f"{SERVICE_PATH}/char1"
+SCAN_CHAR_PATH = f"{SERVICE_PATH}/char2"
 ADV_PATH = "/org/blueos/bluetooth_wifi/advertisement0"
 
 STATUS_FLAGS = ["read", "notify"]
-COMMAND_FLAGS = ["encrypt-authenticated-write"]
-UNENCRYPTED_COMMAND_FLAGS = ["write"]
+SCAN_FLAGS = ["read", "notify"]
+COMMAND_FLAGS = ["write"]
 
 READ_SNAPSHOT_TTL_S = 2.0
 NOTIFY_POLL_INTERVAL_S = 10.0
@@ -126,24 +141,34 @@ class Characteristic(ServiceInterface):
         return self.flags
 
 
-class StatusCharacteristic(Characteristic):
-    """Read/notify compact JSON status."""
+class NotifyingCharacteristic(Characteristic):
+    """Read/notify compact JSON, notified only when its change key differs from the last notification."""
 
-    def __init__(self, bus: MessageBus, handler: CommandHandler) -> None:
-        super().__init__(STATUS_CHAR_PATH, STATUS_CHAR_UUID, STATUS_FLAGS, SERVICE_PATH)
+    label = "value"
+
+    def __init__(self, bus: MessageBus, path: str, uuid: str, flags: List[str]) -> None:
+        super().__init__(path, uuid, flags, SERVICE_PATH)
         self._bus = bus
-        self._handler = handler
         self.notifying = False
         self._snapshot: Optional[bytes] = None
         self._snapshot_time = 0.0
         self._last_notified: Optional[bytes] = None
-        self._poll_task: Optional["asyncio.Task[None]"] = None
 
-    async def build_payload(self) -> bytes:
-        payload = await self._handler.build_status_payload()
+    async def fetch(self) -> Tuple[bytes, bytes]:
+        """Return the current payload and the key used to decide whether it changed."""
+        raise NotImplementedError
+
+    def on_start_notify(self) -> None:
+        pass
+
+    def on_stop_notify(self) -> None:
+        pass
+
+    async def build_payload(self) -> Tuple[bytes, bytes]:
+        payload, key = await self.fetch()
         self._snapshot = payload
         self._snapshot_time = time.monotonic()
-        return payload
+        return payload, key
 
     def _recent_snapshot(self) -> Optional[bytes]:
         if self._snapshot is not None and time.monotonic() - self._snapshot_time <= READ_SNAPSHOT_TTL_S:
@@ -152,56 +177,46 @@ class StatusCharacteristic(Characteristic):
 
     @method()
     async def ReadValue(self, options: Options) -> Bytes:
-        offset = int(option(options, "offset", 0))
+        offset = read_offset(options)
         # Continuation reads (Read Blob) must see the same bytes as the first
         # read, so they are served from the snapshot taken at offset 0.
         payload = self._recent_snapshot() if offset > 0 else None
         if payload is None:
             try:
-                payload = await self.build_payload()
+                payload, _ = await self.build_payload()
             except Exception as error:
-                logger.exception("Failed to build status payload")
-                raise DBusError(BLUEZ_ERROR_FAILED, "status unavailable") from error  # type: ignore[no-untyped-call]
-        try:
-            return slice_for_offset(payload, offset)
-        except ValueError as error:
-            raise DBusError(BLUEZ_ERROR_INVALID_OFFSET, str(error)) from error  # type: ignore[no-untyped-call]
+                logger.exception(f"Failed to build {self.label} payload")
+                raise DBusError(BLUEZ_ERROR_FAILED, f"{self.label} unavailable") from error  # type: ignore[no-untyped-call]
+        return slice_for_offset(payload, offset)
 
     @method()
     def StartNotify(self) -> None:
         if self.notifying:
             return
-        logger.info("Status notifications enabled")
+        logger.info(f"{self.label.capitalize()} notifications enabled")
         self.notifying = True
         self._last_notified = None
-        self._poll_task = self.tasks.spawn(self._poll())
+        self.on_start_notify()
         self.tasks.spawn(self.refresh(force=True))
 
     @method()
     def StopNotify(self) -> None:
         if not self.notifying:
             return
-        logger.info("Status notifications disabled")
+        logger.info(f"{self.label.capitalize()} notifications disabled")
         self.notifying = False
-        if self._poll_task is not None:
-            self._poll_task.cancel()
-            self._poll_task = None
-
-    async def _poll(self) -> None:
-        while True:
-            await asyncio.sleep(NOTIFY_POLL_INTERVAL_S)
-            await self.refresh(force=False)
+        self.on_stop_notify()
 
     async def refresh(self, force: bool) -> None:
-        """Fetch fresh status and notify subscribers."""
+        """Fetch a fresh payload and notify subscribers."""
         try:
-            payload = await self.build_payload()
+            payload, key = await self.build_payload()
         except Exception:
-            logger.exception("Failed to build status payload")
+            logger.exception(f"Failed to build {self.label} payload")
             return
-        if not self.notifying or (not force and payload == self._last_notified):
+        if not self.notifying or (not force and key == self._last_notified):
             return
-        self._last_notified = payload
+        self._last_notified = key
         if not self._bus.connected:
             return
         # BlueZ truncates notifications to ATT MTU - 3; clients should
@@ -217,17 +232,50 @@ class StatusCharacteristic(Characteristic):
         )
 
 
+class StatusCharacteristic(NotifyingCharacteristic):
+    label = "status"
+
+    def __init__(self, bus: MessageBus, handler: CommandHandler) -> None:
+        super().__init__(bus, STATUS_CHAR_PATH, STATUS_CHAR_UUID, STATUS_FLAGS)
+        self._handler = handler
+        self._poll_task: Optional["asyncio.Task[None]"] = None
+
+    async def fetch(self) -> Tuple[bytes, bytes]:
+        status = await self._handler.build_status()
+        return encode_json(status), status_change_key(status)
+
+    def on_start_notify(self) -> None:
+        self._poll_task = self.tasks.spawn(self._poll())
+
+    def on_stop_notify(self) -> None:
+        if self._poll_task is not None:
+            self._poll_task.cancel()
+            self._poll_task = None
+
+    async def _poll(self) -> None:
+        while True:
+            await asyncio.sleep(NOTIFY_POLL_INTERVAL_S)
+            await self.refresh(force=False)
+
+
+class ScanCharacteristic(NotifyingCharacteristic):
+    label = "scan"
+
+    def __init__(self, bus: MessageBus, handler: CommandHandler) -> None:
+        super().__init__(bus, SCAN_CHAR_PATH, SCAN_CHAR_UUID, SCAN_FLAGS)
+        self._handler = handler
+
+    async def fetch(self) -> Tuple[bytes, bytes]:
+        payload = self._handler.scan_payload()
+        return payload, payload
+
+
 class CommandCharacteristic(Characteristic):
-    def __init__(
-        self,
-        handler: CommandHandler,
-        status: StatusCharacteristic,
-        allow_unencrypted: bool,
-    ) -> None:
-        flags = UNENCRYPTED_COMMAND_FLAGS if allow_unencrypted else COMMAND_FLAGS
-        super().__init__(COMMAND_CHAR_PATH, COMMAND_CHAR_UUID, flags, SERVICE_PATH)
+    def __init__(self, handler: CommandHandler, status: StatusCharacteristic, scan: ScanCharacteristic) -> None:
+        super().__init__(COMMAND_CHAR_PATH, COMMAND_CHAR_UUID, COMMAND_FLAGS, SERVICE_PATH)
         self._handler = handler
         self._status = status
+        self._scan = scan
         self._buffers: Dict[str, ChunkedWriteBuffer] = {}
 
     def _buffer_for(self, device: str) -> ChunkedWriteBuffer:
@@ -247,14 +295,14 @@ class CommandCharacteristic(Characteristic):
             raise DBusError(BLUEZ_ERROR_INVALID_VALUE_LENGTH, str(error)) from error  # type: ignore[no-untyped-call]
         except InvalidWriteOffset as error:
             raise DBusError(BLUEZ_ERROR_INVALID_OFFSET, str(error)) from error  # type: ignore[no-untyped-call]
-        # Replying before the Wi-Fi Manager answers keeps slow connects from timing out the ATT write.
+        # Replying before the Wi-Fi Manager answers keeps slow connects and scans from timing out the ATT write.
         if messages:
             self.tasks.spawn(self._execute(messages))
 
     async def _execute(self, messages: List[bytes]) -> None:
         for message in messages:
             await self._handler.handle_raw(message)
-        await self._status.refresh(force=True)
+        await asyncio.gather(self._status.refresh(force=True), self._scan.refresh(force=False))
 
 
 class Advertisement(ServiceInterface):
@@ -285,28 +333,29 @@ class Advertisement(ServiceInterface):
 
 
 class GattApplication:
-    """The BlueZ GATT application: one primary service with the status and command characteristics.
+    """The BlueZ GATT application: one primary service with the status, command and scan characteristics.
 
     BlueZ discovers it through org.freedesktop.DBus.ObjectManager.GetManagedObjects on APP_PATH,
     which dbus-next answers for every interface exported below that path.
     """
 
-    def __init__(self, bus: MessageBus, handler: CommandHandler, allow_unencrypted: bool = False) -> None:
+    def __init__(self, bus: MessageBus, handler: CommandHandler) -> None:
         self.path = APP_PATH
         self.status = StatusCharacteristic(bus, handler)
-        self.command = CommandCharacteristic(handler, self.status, allow_unencrypted)
-        self.service = GattService(SERVICE_PATH, SERVICE_UUID, [self.status.path, self.command.path])
+        self.scan = ScanCharacteristic(bus, handler)
+        self.command = CommandCharacteristic(handler, self.status, self.scan)
+        self.service = GattService(SERVICE_PATH, SERVICE_UUID, [self.status.path, self.command.path, self.scan.path])
         self._bus = bus
 
     def _interfaces(self) -> List[Union[GattService, Characteristic]]:
-        return [self.service, self.status, self.command]
+        return [self.service, self.status, self.command, self.scan]
 
     def export(self) -> None:
         for interface in self._interfaces():
             self._bus.export(interface.path, interface)
 
     def close(self) -> None:
-        for characteristic in (self.status, self.command):
+        for characteristic in (self.status, self.command, self.scan):
             characteristic.tasks.cancel()
         for interface in self._interfaces():
             self._bus.unexport(interface.path, interface)

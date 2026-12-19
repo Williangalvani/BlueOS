@@ -3,21 +3,12 @@ import argparse
 import asyncio
 import logging
 import os
-from pathlib import Path
+import socket
 from typing import List, Optional
 
-from bluetooth_wifi.bluez import (
-    DEFAULT_ADAPTER,
-    RETRY_INTERVAL_S,
-    BluetoothWifiPeripheral,
-)
+from bluetooth_wifi.bluez import DEFAULT_ADAPTER, BluetoothWifiPeripheral
 from bluetooth_wifi.protocol import CommandHandler
-from bluetooth_wifi.secret import (
-    DEFAULT_SECRET_FILE,
-    ENV_SECRET,
-    ENV_SECRET_FILE,
-    load_or_create_secret,
-)
+from bluetooth_wifi.system_status import SystemProbe
 from bluetooth_wifi.wifi_client import DEFAULT_BASE_URL, ENV_BASE_URL, WifiClient
 from commonwealth.utils.logs import InterceptHandler, init_logger
 from commonwealth.utils.sentry_config import init_sentry_async
@@ -26,6 +17,18 @@ from loguru import logger
 SERVICE_NAME = "bluetooth-wifi"
 ENV_NAME = "BLUEOS_BT_NAME"
 DEFAULT_NAME = "BlueOS-WiFi"
+NAME_PREFIX = "BlueOS-"
+MAX_NAME_CHARS = 20
+
+
+def advertised_name(hostname: str, override: Optional[str] = None) -> str:
+    """Return the LocalName: the explicit override, else "BlueOS-<short hostname>" when short enough."""
+    if override:
+        return override
+    name = NAME_PREFIX + hostname.split(".", 1)[0].strip()
+    if name == NAME_PREFIX or len(name) > MAX_NAME_CHARS:
+        return DEFAULT_NAME
+    return name
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -36,37 +39,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help=f"Wi-Fi Manager base URL (default: ${ENV_BASE_URL} or {DEFAULT_BASE_URL})",
     )
     parser.add_argument(
-        "--secret-file",
-        type=Path,
-        default=Path(os.environ.get(ENV_SECRET_FILE) or DEFAULT_SECRET_FILE),
-        help=f"shared secret file, created if missing (default: ${ENV_SECRET_FILE} or {DEFAULT_SECRET_FILE}); "
-        f"${ENV_SECRET} overrides it",
-    )
-    parser.add_argument(
         "--name",
-        default=os.environ.get(ENV_NAME) or DEFAULT_NAME,
-        help=f"advertised LocalName (default: ${ENV_NAME} or {DEFAULT_NAME})",
+        default=os.environ.get(ENV_NAME) or None,
+        help=f"advertised LocalName (default: ${ENV_NAME}, else {NAME_PREFIX}<hostname> if it fits in "
+        f"{MAX_NAME_CHARS} characters, else {DEFAULT_NAME})",
     )
     parser.add_argument(
         "--adapter",
         default=DEFAULT_ADAPTER,
         help=f"HCI adapter (default: {DEFAULT_ADAPTER})",
     )
-    parser.add_argument(
-        "--allow-unencrypted",
-        action="store_true",
-        help="DEBUG ONLY: accept command writes over unencrypted (unpaired) links",
-    )
     return parser.parse_args(argv)
-
-
-async def load_secret(path: Path) -> str:
-    while True:
-        try:
-            return load_or_create_secret(path)
-        except (OSError, ValueError) as error:
-            logger.error(f"Cannot load the shared secret: {error}. Retrying in {RETRY_INTERVAL_S:g}s")
-            await asyncio.sleep(RETRY_INTERVAL_S)
 
 
 async def main() -> None:
@@ -76,22 +59,19 @@ async def main() -> None:
     logger.info("Starting Bluetooth Wi-Fi service")
     await init_sentry_async(SERVICE_NAME)
 
-    if args.allow_unencrypted:
-        logger.warning("--allow-unencrypted set: Wi-Fi passwords may be sent over an unencrypted link")
-
     wifi = WifiClient(args.wifi_url)
+    system = SystemProbe()
     logger.info(f"Using Wi-Fi Manager at {wifi.base_url}")
     try:
-        handler = CommandHandler(wifi, await load_secret(args.secret_file))
         peripheral = BluetoothWifiPeripheral(
-            handler,
+            CommandHandler(wifi, system),
             adapter=args.adapter,
-            local_name=args.name,
-            allow_unencrypted=args.allow_unencrypted,
+            local_name=advertised_name(socket.gethostname(), args.name),
         )
         await peripheral.run()
     finally:
         await wifi.close()
+        await system.close()
         logger.info("Bluetooth Wi-Fi service stopped")
 
 

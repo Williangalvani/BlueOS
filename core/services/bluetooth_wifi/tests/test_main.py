@@ -3,11 +3,10 @@ import importlib.util
 import os
 from pathlib import Path
 from types import ModuleType
-from typing import List
+from typing import Optional
 from unittest import mock
 
 import pytest
-from bluetooth_wifi.secret import DEFAULT_SECRET_FILE
 
 
 @pytest.fixture(scope="module")
@@ -23,53 +22,60 @@ def main() -> ModuleType:
 def test_defaults(main: ModuleType) -> None:
     with mock.patch.dict(os.environ, {}, clear=True):
         args = main.parse_args([])
-    assert args.name == "BlueOS-WiFi"
-    assert args.secret_file == DEFAULT_SECRET_FILE
+    assert args.name is None
     assert args.wifi_url is None
     assert args.adapter == "hci0"
-    assert not args.allow_unencrypted
+    assert vars(args).keys() == {"name", "wifi_url", "adapter"}
+
+
+@pytest.mark.parametrize("removed", ["--secret-file", "--allow-unencrypted"])
+def test_removed_options_are_rejected(main: ModuleType, removed: str) -> None:
+    with pytest.raises(SystemExit):
+        main.parse_args([removed])
 
 
 def test_environment_overrides(main: ModuleType) -> None:
-    env = {"BLUEOS_BT_NAME": "MyBoat", "BLUEOS_BT_SECRET_FILE": "/tmp/bt-secret"}
-    with mock.patch.dict(os.environ, env, clear=True):
+    with mock.patch.dict(os.environ, {"BLUEOS_BT_NAME": "MyBoat"}, clear=True):
         args = main.parse_args([])
     assert args.name == "MyBoat"
-    assert args.secret_file == Path("/tmp/bt-secret")
 
 
 def test_cli_overrides_environment(main: ModuleType) -> None:
-    env = {"BLUEOS_BT_NAME": "MyBoat", "BLUEOS_BT_SECRET_FILE": "/tmp/bt-secret"}
-    argv = [
-        "--name",
-        "Other",
-        "--secret-file",
-        "/tmp/other",
-        "--wifi-url",
-        "http://h:9000/v1.0",
-        "--adapter",
-        "hci1",
-    ]
-    with mock.patch.dict(os.environ, env, clear=True):
+    argv = ["--name", "Other", "--wifi-url", "http://h:9000/v1.0", "--adapter", "hci1"]
+    with mock.patch.dict(os.environ, {"BLUEOS_BT_NAME": "MyBoat"}, clear=True):
         args = main.parse_args(argv)
     assert args.name == "Other"
-    assert args.secret_file == Path("/tmp/other")
     assert args.wifi_url == "http://h:9000/v1.0"
     assert args.adapter == "hci1"
 
 
-@pytest.mark.asyncio
-async def test_load_secret_retries_instead_of_crashing(main: ModuleType, tmp_path: Path) -> None:
-    path = tmp_path / "secret"
-    path.mkdir()
-    attempts: List[float] = []
+def test_default_name_constant(main: ModuleType) -> None:
+    assert main.DEFAULT_NAME == "BlueOS-WiFi"
 
-    async def no_sleep(seconds: float) -> None:
-        attempts.append(seconds)
-        if len(attempts) == 2:
-            path.rmdir()
 
-    with mock.patch.object(main.asyncio, "sleep", no_sleep), mock.patch.dict(os.environ, {}, clear=True):
-        secret = await main.load_secret(path)
-    assert len(attempts) == 2
-    assert path.read_text(encoding="utf-8").strip() == secret
+@pytest.mark.parametrize(
+    "hostname, override, expected",
+    [
+        ("blueos", None, "BlueOS-blueos"),
+        ("blueos.local", None, "BlueOS-blueos"),
+        ("rov-07.lab.example.com", None, "BlueOS-rov-07"),
+        ("abcdefghijklm", None, "BlueOS-abcdefghijklm"),
+        ("abcdefghijklmn", None, "BlueOS-WiFi"),
+        ("abcdefghijklmn.local", None, "BlueOS-WiFi"),
+        ("", None, "BlueOS-WiFi"),
+        (".local", None, "BlueOS-WiFi"),
+        ("blueos", "MyBoat", "MyBoat"),
+        ("abcdefghijklmnopqrstuvwxyz", "A-Very-Long-Explicit-Name", "A-Very-Long-Explicit-Name"),
+        ("blueos", "", "BlueOS-blueos"),
+    ],
+)
+def test_advertised_name(main: ModuleType, hostname: str, override: Optional[str], expected: str) -> None:
+    name = main.advertised_name(hostname, override)
+    assert name == expected
+    assert override or len(name) <= 20
+
+
+def test_advertised_name_from_environment(main: ModuleType) -> None:
+    with mock.patch.dict(os.environ, {"BLUEOS_BT_NAME": "MyBoat"}, clear=True):
+        args = main.parse_args([])
+    assert main.advertised_name("blueos", args.name) == "MyBoat"

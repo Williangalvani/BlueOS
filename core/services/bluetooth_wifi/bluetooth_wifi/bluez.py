@@ -153,14 +153,12 @@ class BluetoothWifiPeripheral:
         handler: CommandHandler,
         adapter: str = DEFAULT_ADAPTER,
         local_name: str = "BlueOS-WiFi",
-        allow_unencrypted: bool = False,
         bus_factory: BusFactory = connect_system_bus,
         retry_interval: float = RETRY_INTERVAL_S,
     ) -> None:
         self.handler = handler
         self.adapter = adapter
         self.local_name = local_name
-        self.allow_unencrypted = allow_unencrypted
         self.bus_factory = bus_factory
         self.retry_interval = retry_interval
         self._last_problem: Optional[str] = None
@@ -202,7 +200,7 @@ class BluetoothWifiPeripheral:
             bluez_lost = await watch_name_lost(bus, BLUEZ_SERVICE)
             adapter_path = await prepare_adapter(bus, self.adapter)
 
-            app = GattApplication(bus, self.handler, self.allow_unencrypted)
+            app = GattApplication(bus, self.handler)
             app.export()
             advertisement = Advertisement(self.local_name)
             bus.export(advertisement.path, advertisement)

@@ -28,6 +28,7 @@ from bluetooth_wifi.gatt import (
     COMMAND_CHAR_PATH,
     GATT_CHRC_IFACE,
     LE_ADV_IFACE,
+    SCAN_CHAR_PATH,
     SERVICE_PATH,
     STATUS_CHAR_PATH,
     Bool,
@@ -39,9 +40,9 @@ from dbus_next.message import Message
 from dbus_next.service import ServiceInterface, dbus_property
 from dbus_next.signature import Variant
 from tests.helpers import (
-    SECRET,
     WIFI_PASSWORD,
     FakeBus,
+    FakeSystem,
     FakeWifi,
     LogCapture,
     wait_until,
@@ -156,7 +157,7 @@ async def bluez_bus(fake_bluez: FakeBluez) -> AsyncIterator[FakeBluezBus]:
 
 @pytest.fixture
 def handler() -> CommandHandler:
-    return CommandHandler(FakeWifi(), SECRET)
+    return CommandHandler(FakeWifi(), FakeSystem())
 
 
 class TestPrepareAdapter:
@@ -236,6 +237,7 @@ class TestServe:
             SERVICE_PATH,
             STATUS_CHAR_PATH,
             COMMAND_CHAR_PATH,
+            SCAN_CHAR_PATH,
         }
         assert fake_bluez.adv_properties is not None
         assert fake_bluez.adv_properties["LocalName"] == Variant("s", "MyBoat")
@@ -400,7 +402,9 @@ async def dbus_daemon(tmp_path: Path) -> AsyncIterator[str]:
 
 @pytest.mark.timeout(30)
 @pytest.mark.asyncio
-async def test_end_to_end_over_a_real_bus(dbus_daemon: str) -> None:  # pylint: disable=too-many-locals
+async def test_end_to_end_over_a_real_bus(  # pylint: disable=too-many-locals,too-many-statements
+    dbus_daemon: str,
+) -> None:
     """Run the service against a fake bluetoothd on a private dbus-daemon, calling it the way BlueZ does."""
     bluez_bus = await connect(dbus_daemon)
     adapter = Adapter()
@@ -464,11 +468,13 @@ async def test_end_to_end_over_a_real_bus(dbus_daemon: str) -> None:  # pylint: 
     async def factory() -> PatchedMessageBus:
         return await connect(dbus_daemon)
 
-    serving = asyncio.ensure_future(BluetoothWifiPeripheral(CommandHandler(wifi, SECRET), bus_factory=factory).serve())
+    serving = asyncio.ensure_future(
+        BluetoothWifiPeripheral(CommandHandler(wifi, FakeSystem()), bus_factory=factory).serve()
+    )
     await wait_until(lambda: "RegisterAdvertisement" in registered, timeout=10)
     assert adapter.powered
     service_name, objects = registered["RegisterApplication"]
-    assert objects[COMMAND_CHAR_PATH][GATT_CHRC_IFACE]["Flags"] == Variant("as", ["encrypt-authenticated-write"])
+    assert objects[COMMAND_CHAR_PATH][GATT_CHRC_IFACE]["Flags"] == Variant("as", ["write"])
     assert registered["RegisterAdvertisement"][1]["LocalName"] == Variant("s", "BlueOS-WiFi")
 
     async def characteristic(path: str, member: str, signature: str = "", body: Optional[List[Any]] = None) -> Message:
@@ -487,7 +493,7 @@ async def test_end_to_end_over_a_real_bus(dbus_daemon: str) -> None:  # pylint: 
 
     reply = await characteristic(STATUS_CHAR_PATH, "ReadValue", "a{sv}", [{"offset": Variant("q", 0)}])
     assert reply.signature == "ay"
-    assert json.loads(reply.body[0])["ssid"] == "BoatNet"
+    assert json.loads(reply.body[0])["wifi"]["ssid"] == "BoatNet"
 
     await characteristic(STATUS_CHAR_PATH, "StartNotify")
     await wait_until(lambda: len(notifications) == 1)
@@ -498,10 +504,9 @@ async def test_end_to_end_over_a_real_bus(dbus_daemon: str) -> None:  # pylint: 
 
     command = json.dumps(
         {
-            "cmd": "connect",
+            "cmd": "connect_wifi",
             "ssid": "BoatNet",
             "password": WIFI_PASSWORD,
-            "token": SECRET,
         }
     ).encode()
     for start in range(0, len(command), 20):
@@ -517,7 +522,9 @@ async def test_end_to_end_over_a_real_bus(dbus_daemon: str) -> None:  # pylint: 
     def last_cmd() -> Any:
         return json.loads(notifications[-1])["last_cmd"]
 
-    await wait_until(lambda: last_cmd() == {"cmd": "connect", "ok": True, "message": "accepted"})
+    await wait_until(lambda: last_cmd() is not None and last_cmd()["cmd"] == "connect_wifi")
+    assert last_cmd()["ok"] is True
+    assert last_cmd()["error"] is None
     assert ("connect", "BoatNet", WIFI_PASSWORD, False) in wifi.calls
 
     bluez_bus.disconnect()  # type: ignore[no-untyped-call]
