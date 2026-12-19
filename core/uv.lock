@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -12,6 +12,7 @@ members = [
     "bag-of-holding",
     "beacon",
     "blueos-core",
+    "bluetooth-wifi",
     "bridges",
     "bridget",
     "cable-guy",
@@ -360,10 +361,12 @@ wheels = [
 name = "blueos-core"
 version = "1.4.0"
 source = { virtual = "." }
+default-groups = ["dev", "lint"]
 dependencies = [
     { name = "ardupilot-manager" },
     { name = "bag-of-holding" },
     { name = "beacon" },
+    { name = "bluetooth-wifi" },
     { name = "bridges" },
     { name = "bridget" },
     { name = "cable-guy" },
@@ -412,6 +415,7 @@ requires-dist = [
     { name = "ardupilot-manager", virtual = "services/ardupilot_manager" },
     { name = "bag-of-holding", virtual = "services/bag_of_holding" },
     { name = "beacon", virtual = "services/beacon" },
+    { name = "bluetooth-wifi", virtual = "services/bluetooth_wifi" },
     { name = "bridges", editable = "libs/bridges" },
     { name = "bridget", virtual = "services/bridget" },
     { name = "cable-guy", virtual = "services/cable_guy" },
@@ -466,6 +470,25 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/33/20/729c798611f92f550a668b44fa4bac8eb0def6eea6a5388800a0b7d9e190/bluerobotics-ping-0.1.5.tar.gz", hash = "sha256:f577cacb8f1d0d42bca14dfa5ce2d0740d6afd437f9119b10e1dde751890fb4f", size = 20814, upload-time = "2023-09-07T16:16:13.936Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/d9/72cd1f5c2b3c8ed1255f6bf24304d586affd2cc3b838eb08be2aaf4874d1/bluerobotics_ping-0.1.5-py3-none-any.whl", hash = "sha256:d9b3ba8928ee21d73b7005058a324a71fbb88cec1e4997409adf0a98ae2b10fe", size = 24155, upload-time = "2023-09-07T16:16:12.344Z" },
+]
+
+[[package]]
+name = "bluetooth-wifi"
+version = "0.1.0"
+source = { virtual = "services/bluetooth_wifi" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "commonwealth" },
+    { name = "dbus-next" },
+    { name = "loguru" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiohttp", specifier = "==3.13.2" },
+    { name = "commonwealth", editable = "libs/commonwealth" },
+    { name = "dbus-next", specifier = "==0.2.3" },
+    { name = "loguru", specifier = "==0.7.3" },
 ]
 
 [[package]]
@@ -745,6 +768,15 @@ requires-dist = [
     { name = "pydantic", specifier = "==2.12.5" },
     { name = "python-multipart", specifier = "==0.0.21" },
     { name = "uvicorn", specifier = "==0.38.0" },
+]
+
+[[package]]
+name = "dbus-next"
+version = "0.2.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ce/45/6a40fbe886d60a8c26f480e7d12535502b5ba123814b3b9a0b002ebca198/dbus_next-0.2.3.tar.gz", hash = "sha256:f4eae26909332ada528c0a3549dda8d4f088f9b365153952a408e28023a626a5", size = 71112, upload-time = "2021-07-25T22:11:28.398Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d2/fc/c0a3f4c4eaa5a22fbef91713474666e13d0ea2a69c84532579490a9f2cc8/dbus_next-0.2.3-py3-none-any.whl", hash = "sha256:58948f9aff9db08316734c0be2a120f6dc502124d9642f55e90ac82ffb16a18b", size = 57885, upload-time = "2021-07-25T22:11:25.466Z" },
 ]
 
 [[package]]

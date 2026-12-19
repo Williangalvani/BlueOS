@@ -1,0 +1,14 @@
+[project]
+name = "bluetooth_wifi"
+version = "0.1.0"
+description = "Wi-Fi control over Bluetooth Low Energy (BlueZ GATT server)."
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp==3.13.2",
+    "commonwealth==0.1.0",
+    "dbus-next==0.2.3",
+    "loguru==0.7.3",
+]
+
+[tool.uv]
+package = false

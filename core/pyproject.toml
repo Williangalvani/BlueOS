@@ -10,6 +10,7 @@ dependencies = [
   "ardupilot_manager",
   "bag_of_holding",
   "beacon",
+  "bluetooth_wifi",
   "bridget",
   "cable_guy",
   "commander",
@@ -60,6 +61,7 @@ filebrowser = { workspace = true }
 ardupilot_manager = { workspace = true }
 bag_of_holding = { workspace = true }
 beacon = { workspace = true }
+bluetooth_wifi = { workspace = true }
 bridget = { workspace = true }
 cable_guy = { workspace = true }
 commander = { workspace = true }
