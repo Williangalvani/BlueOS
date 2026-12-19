@@ -520,11 +520,11 @@ async def test_end_to_end_over_a_real_bus(  # pylint: disable=too-many-locals,to
         assert reply.message_type == MessageType.METHOD_RETURN
 
     def last_cmd() -> Any:
-        return json.loads(notifications[-1])["last_cmd"]
+        return json.loads(notifications[-1]).get("last_cmd")
 
-    await wait_until(lambda: last_cmd() is not None and last_cmd()["cmd"] == "connect_wifi")
+    await wait_until(lambda: last_cmd() is not None and last_cmd().get("cmd") == "connect_wifi")
     assert last_cmd()["ok"] is True
-    assert last_cmd()["error"] is None
+    assert "error" not in last_cmd()
     assert ("connect", "BoatNet", WIFI_PASSWORD, False) in wifi.calls
 
     bluez_bus.disconnect()  # type: ignore[no-untyped-call]

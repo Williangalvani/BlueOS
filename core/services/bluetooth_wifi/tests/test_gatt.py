@@ -22,6 +22,7 @@ from bluetooth_wifi.gatt import (
 )
 from bluetooth_wifi.protocol import (
     COMMAND_CHAR_UUID,
+    MAX_ATTRIBUTE_BYTES,
     SCAN_CHAR_UUID,
     SERVICE_UUID,
     STATUS_CHAR_UUID,
@@ -246,8 +247,31 @@ class TestStatusCharacteristic:
         assert status["v"] == "0.2"
         assert status["wifi"]["ssid"] == "BoatNet"
         assert status["ethernet"]["ips"] == ["192.168.2.2"]
-        assert status["last_cmd"] is None
+        assert "last_cmd" not in status
+        assert "signal" not in status["wifi"]
         assert "ssid" not in status
+
+    @pytest.mark.asyncio
+    async def test_oversized_status_is_reduced_to_one_attribute(
+        self, bus: FakeBus, app: GattApplication, wifi: FakeWifi, system: FakeSystem
+    ) -> None:
+        wifi.status.update(ssid="\U0001f6a4" * 8, error="\u00e7" * 300)
+        system.status["ethernet"]["ips"] = [f"192.168.2.{index}" for index in range(10)]
+        system.status["zerotier"] = [f"10.147.17.{index}" for index in range(10)]
+        system.status["hostname"] = "blueos-" + "x" * 56
+        full = (await read(bus)).body[0]
+        assert len(full) <= MAX_ATTRIBUTE_BYTES
+        status = json.loads(full)
+        assert status["wifi"]["ssid"] == "\U0001f6a4" * 8
+        assert status["ethernet"]["ips"] == ["192.168.2.0", "192.168.2.1"]
+        mtu_payload = 22
+        received = full[:mtu_payload]
+        while True:
+            chunk = (await read(bus, len(received))).body[0][:mtu_payload]
+            received += chunk
+            if len(chunk) < mtu_payload:
+                break
+        assert received == full
 
     @pytest.mark.asyncio
     async def test_long_read_is_served_from_one_snapshot(
@@ -437,6 +461,18 @@ class TestScanCharacteristic:
         assert (await read(bus, len(full) + 5, SCAN_CHAR_PATH)).body[0] == b""
 
     @pytest.mark.asyncio
+    async def test_many_networks_fit_in_one_attribute(self, bus: FakeBus, app: GattApplication, wifi: FakeWifi) -> None:
+        networks = [{"ssid": f"{'x' * 28}{index:04d}", "signal": -40 - index, "secured": True} for index in range(15)]
+        wifi.scan_outcome["networks"] = networks
+        await write(bus, b'{"cmd":"scan_wifi"}')
+        await wait_until(lambda: app.scan._handler.scan_result["ts"] is not None)
+        full = (await read(bus, path=SCAN_CHAR_PATH)).body[0]
+        assert len(full) <= MAX_ATTRIBUTE_BYTES
+        kept = json.loads(full)["networks"]
+        assert 0 < len(kept) < len(networks)
+        assert kept == networks[: len(kept)]
+
+    @pytest.mark.asyncio
     async def test_stop_notify(self, bus: FakeBus, app: GattApplication) -> None:
         await bus.invoke(SCAN_CHAR_PATH, GATT_CHRC_IFACE, "StartNotify")
         await wait_until(lambda: len(value_notifications(bus, SCAN_CHAR_PATH)) == 1)
@@ -462,7 +498,7 @@ class TestCommandCharacteristic:
         await wait_until(lambda: len(value_notifications(bus)) == 2)
         assert ("connect", "BoatNet", WIFI_PASSWORD, False) in wifi.calls
         last_cmd = last_status(bus)["last_cmd"]
-        assert last_cmd == {"ok": True, "cmd": "connect_wifi", "error": None, "ts": last_cmd["ts"]}
+        assert last_cmd == {"ok": True, "cmd": "connect_wifi", "ts": last_cmd["ts"]}
         assert isinstance(last_cmd["ts"], int)
 
     @pytest.mark.asyncio

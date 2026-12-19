@@ -1,13 +1,15 @@
 # pylint: disable=redefined-outer-name
 import asyncio
+import copy
 import json
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Tuple
 from unittest import mock
 
 import pytest
 from bluetooth_wifi import protocol
 from bluetooth_wifi.protocol import (
     COMMAND_CHAR_UUID,
+    MAX_ATTRIBUTE_BYTES,
     SCAN_CHAR_UUID,
     SERVICE_UUID,
     STATUS_CHAR_UUID,
@@ -16,6 +18,8 @@ from bluetooth_wifi.protocol import (
     InvalidWriteOffset,
     WriteBufferOverflow,
     encode_json,
+    encode_scan,
+    encode_status,
     read_offset,
     slice_for_offset,
     status_change_key,
@@ -33,10 +37,57 @@ from tests.helpers import (
 )
 
 NOW = 1_766_000_000
+SSID_32_BYTES = "\U0001f6a4" * 8
+LONG_ERROR = "Falha na conex\u00e3o: " + "\u00e7" * 200
 
 
 def encode(obj: Any) -> bytes:
     return json.dumps(obj).encode("utf-8")
+
+
+def worst_case_status() -> Dict[str, Any]:
+    return {
+        "v": "0.2",
+        "ts": NOW,
+        "hostname": "blueos-" + "x" * 56,
+        "blueos_version": "1.4.0-beta.12",
+        "uptime_s": 31_536_000,
+        "wifi": {
+            "ok": False,
+            "state": "disconnected",
+            "wpa_state": "4WAY_HANDSHAKE",
+            "ssid": SSID_32_BYTES,
+            "ip_address": "192.168.100.200",
+            "mode": "station",
+            "hotspot_enabled": False,
+            "hotspot_supported": True,
+            "signal": -87,
+            "error": LONG_ERROR,
+        },
+        "ethernet": {
+            "present": True,
+            "up": True,
+            "carrier": True,
+            "speed_mbps": 1000,
+            "ips": [f"192.168.{index}.{index + 100}" for index in range(8)],
+        },
+        "zerotier": [f"10.147.{index}.{index + 200}" for index in range(8)],
+        "autopilot": {
+            "reachable": True,
+            "connected": True,
+            "board": "Navigator",
+            "platform": "navigator64",
+            "firmware": "4.5.2-dev",
+        },
+        "last_cmd": {"ok": False, "cmd": "connect_wifi", "error": LONG_ERROR, "ts": NOW},
+    }
+
+
+def long_networks(count: int = 15) -> List[Dict[str, Any]]:
+    return [
+        {"ssid": f"{SSID_32_BYTES[:7]}{index:04d}", "signal": -40 - index, "secured": index % 2 == 0}
+        for index in range(count)
+    ]
 
 
 def connect_cmd(**overrides: Any) -> Dict[str, Any]:
@@ -277,6 +328,57 @@ class TestScan:
         await handler.handle({"cmd": "scan_wifi"})
         assert (await handler.build_status())["last_cmd"] == ok_result("scan_wifi")
 
+    @pytest.mark.asyncio
+    async def test_payload_keeps_the_strongest_networks_that_fit(self, handler: CommandHandler, wifi: FakeWifi) -> None:
+        networks = long_networks()
+        wifi.scan_outcome["networks"] = networks
+        await handler.handle({"cmd": "scan_wifi"})
+        assert handler.scan_result["networks"] == networks
+        raw = handler.scan_payload()
+        assert len(encode_json(handler.scan_result)) > MAX_ATTRIBUTE_BYTES
+        assert len(raw) <= MAX_ATTRIBUTE_BYTES
+        kept = json.loads(raw)["networks"]
+        assert 0 < len(kept) < len(networks)
+        assert kept == networks[: len(kept)]
+        assert len(encode_json({"ok": True, "networks": networks[: len(kept) + 1], "ts": NOW})) > MAX_ATTRIBUTE_BYTES
+
+
+class TestEncodeScan:
+    def test_everything_that_fits_is_unchanged(self) -> None:
+        scan = {"ok": True, "networks": SCAN_NETWORKS, "ts": NOW}
+        assert encode_scan(scan) == encode_json(scan)
+
+    @pytest.mark.parametrize("limit", [MAX_ATTRIBUTE_BYTES, 300, 120])
+    def test_stops_at_the_first_network_that_does_not_fit(self, limit: int) -> None:
+        networks = long_networks()
+        raw = encode_scan({"ok": True, "networks": networks, "ts": NOW}, limit)
+        assert len(raw) <= limit
+        kept = json.loads(raw)["networks"]
+        assert kept == networks[: len(kept)]
+        assert len(encode_json({"ok": True, "networks": networks[: len(kept) + 1], "ts": NOW})) > limit
+
+    def test_keeps_key_order(self) -> None:
+        raw = encode_scan({"ok": True, "networks": long_networks(), "ts": NOW})
+        assert list(json.loads(raw)) == ["ok", "networks", "ts"]
+
+    def test_long_error_is_truncated_to_fit(self) -> None:
+        scan = {"ok": False, "error": LONG_ERROR * 2, "networks": [], "ts": NOW}
+        raw = encode_scan(scan)
+        assert len(raw) <= MAX_ATTRIBUTE_BYTES
+        decoded = json.loads(raw)
+        assert decoded["error"] == LONG_ERROR[:57] + "..."
+        assert decoded == dict(scan, error=decoded["error"])
+
+    def test_short_error_is_unchanged(self) -> None:
+        scan = {"ok": False, "error": "scan busy, retry", "networks": [], "ts": NOW}
+        assert encode_scan(scan) == encode_json(scan)
+
+    def test_does_not_modify_its_input(self) -> None:
+        scan = {"ok": True, "networks": long_networks(), "ts": NOW}
+        original = copy.deepcopy(scan)
+        encode_scan(scan)
+        assert scan == original
+
 
 class TestStatus:
     @pytest.mark.asyncio
@@ -318,12 +420,41 @@ class TestStatus:
         ]
 
     @pytest.mark.asyncio
+    async def test_payload_leaves_out_nulls_and_wpa_state(self, handler: CommandHandler) -> None:
+        status = json.loads(encode_status(await handler.build_status()))
+        assert status == {
+            "v": "0.2",
+            "ts": NOW,
+            "hostname": "blueos",
+            "blueos_version": "1.4.0",
+            "uptime_s": 1234,
+            "wifi": {
+                "ok": True,
+                "state": "connected",
+                "ssid": "BoatNet",
+                "ip_address": "192.168.1.42",
+                "mode": "station",
+                "hotspot_enabled": False,
+                "hotspot_supported": True,
+            },
+            "ethernet": SYSTEM_STATUS["ethernet"],
+            "zerotier": ["10.147.17.5"],
+            "autopilot": SYSTEM_STATUS["autopilot"],
+        }
+
+    @pytest.mark.asyncio
     async def test_payload_is_compact_and_includes_last_cmd(self, handler: CommandHandler) -> None:
         await handler.handle(connect_cmd())
-        raw = encode_json(await handler.build_status())
+        raw = encode_status(await handler.build_status())
         assert b" " not in raw
-        assert raw == json.dumps(json.loads(raw), separators=(",", ":")).encode()
-        assert json.loads(raw)["last_cmd"] == ok_result("connect_wifi")
+        assert raw == json.dumps(json.loads(raw), separators=(",", ":"), ensure_ascii=False).encode()
+        assert json.loads(raw)["last_cmd"] == {"ok": True, "cmd": "connect_wifi", "ts": NOW}
+
+    @pytest.mark.asyncio
+    async def test_payload_of_failed_command(self, handler: CommandHandler) -> None:
+        await handler.handle_raw(b"not json")
+        last_cmd = json.loads(encode_status(await handler.build_status()))["last_cmd"]
+        assert last_cmd == {"ok": False, "error": "command is not valid JSON", "ts": NOW}
 
     @pytest.mark.asyncio
     async def test_wifi_error_is_nested(self, handler: CommandHandler, wifi: FakeWifi) -> None:
@@ -338,7 +469,7 @@ class TestStatus:
     async def test_utf8_ssid(self, handler: CommandHandler, wifi: FakeWifi) -> None:
         ssid = "Barco-\u00e7\u00e3o-\U0001f6a4"
         wifi.status["ssid"] = ssid
-        assert ssid.encode("utf-8") in encode_json(await handler.build_status())
+        assert ssid.encode("utf-8") in encode_status(await handler.build_status())
 
     @pytest.mark.asyncio
     async def test_backend_crashes_fall_back(self, handler: CommandHandler, wifi: FakeWifi, system: FakeSystem) -> None:
@@ -356,7 +487,7 @@ class TestStatus:
     @pytest.mark.asyncio
     async def test_unknown_wifi_keys_are_dropped(self, handler: CommandHandler, wifi: FakeWifi) -> None:
         wifi.status.update(password=WIFI_PASSWORD, hotspot_password=HOTSPOT_PASSWORD, psk="x")
-        raw = encode_json(await handler.build_status()).decode("utf-8")
+        raw = encode_status(await handler.build_status()).decode("utf-8")
         assert_no_secrets(raw)
         assert "psk" not in raw
         assert "password" not in raw
@@ -382,10 +513,195 @@ class TestStatus:
         ]
         for cmd in commands:
             await handler.handle_raw(encode(cmd))
-            assert_no_secrets(encode_json(await handler.build_status()).decode("utf-8"), "short1")
+            assert_no_secrets(encode_status(await handler.build_status()).decode("utf-8"), "short1")
             assert_no_secrets(handler.scan_payload().decode("utf-8"), "short1")
         assert logs.records
         assert_no_secrets(logs.text, "short1")
+
+
+TRUNCATED_ERROR = LONG_ERROR[:57] + "..."
+# Each check holds once the matching reduction has been applied, in the order they are applied.
+REDUCTION_CHECKS: List[Callable[[Dict[str, Any]], bool]] = [
+    lambda status: status["last_cmd"]["error"] == status["wifi"].get("error", TRUNCATED_ERROR) == TRUNCATED_ERROR,
+    lambda status: status["ethernet"]["ips"] == ["192.168.0.100", "192.168.1.101"]
+    and status["zerotier"] == ["10.147.0.200", "10.147.1.201"],
+    lambda status: "firmware" not in status["autopilot"],
+    lambda status: "platform" not in status["autopilot"],
+    lambda status: "error" not in status["wifi"],
+]
+
+
+class TestEncodeStatus:
+    def test_nulls_are_left_out_everywhere(self) -> None:
+        status = {
+            "v": "0.2",
+            "ts": NOW,
+            "hostname": None,
+            "blueos_version": None,
+            "uptime_s": None,
+            "wifi": {"ok": False, "state": None, "wpa_state": "SCANNING", "ssid": None, "mode": None, "signal": None},
+            "ethernet": None,
+            "zerotier": [],
+            "autopilot": {"reachable": False, "connected": False, "board": None, "platform": None, "firmware": None},
+            "last_cmd": {"ok": False, "cmd": None, "error": "command is not valid JSON", "ts": NOW},
+        }
+        assert json.loads(encode_status(status)) == {
+            "v": "0.2",
+            "ts": NOW,
+            "wifi": {"ok": False, "wpa_state": "SCANNING"},
+            "zerotier": [],
+            "autopilot": {"reachable": False, "connected": False},
+            "last_cmd": {"ok": False, "error": "command is not valid JSON", "ts": NOW},
+        }
+
+    def test_null_last_cmd_is_left_out(self) -> None:
+        assert json.loads(encode_status({"v": "0.2", "ts": NOW, "last_cmd": None})) == {"v": "0.2", "ts": NOW}
+
+    def test_wpa_state_is_left_out_when_state_is_known(self) -> None:
+        wifi = {"ok": True, "state": "connected", "wpa_state": "COMPLETED"}
+        assert json.loads(encode_status({"wifi": wifi})) == {"wifi": {"ok": True, "state": "connected"}}
+
+    def test_status_that_fits_is_not_reduced(self) -> None:
+        status = worst_case_status()
+        raw = encode_status(status, limit=10_000)
+        decoded = json.loads(raw)
+        assert not any(check(decoded) for check in REDUCTION_CHECKS)
+        del status["wifi"]["wpa_state"]
+        assert decoded == status
+        assert list(decoded) == list(status)
+        assert len(encode_status(status, limit=len(raw))) == len(raw)
+
+    @staticmethod
+    def connected_status() -> Dict[str, Any]:
+        return {
+            "v": "0.2",
+            "ts": NOW,
+            "hostname": "blueos",
+            "blueos_version": "1.5.0-beta.3",
+            "uptime_s": 86_400,
+            "wifi": {
+                "ok": True,
+                "state": "connected",
+                "wpa_state": "COMPLETED",
+                "ssid": "Marina-Guest-5G",
+                "ip_address": "192.168.15.37",
+                "mode": None,
+                "hotspot_enabled": False,
+                "hotspot_supported": True,
+                "signal": None,
+            },
+            "ethernet": dict(SYSTEM_STATUS["ethernet"], ips=["192.168.2.2", "10.0.0.12"]),
+            "zerotier": ["10.147.17.5"],
+            "autopilot": SYSTEM_STATUS["autopilot"],
+            "last_cmd": {"ok": True, "cmd": "connect_wifi", "error": None, "ts": NOW},
+        }
+
+    @staticmethod
+    def without_nulls(status: Dict[str, Any]) -> Dict[str, Any]:
+        expected = copy.deepcopy(status)
+        for key in ("wpa_state", "mode", "signal"):
+            del expected["wifi"][key]
+        del expected["last_cmd"]["error"]
+        return expected
+
+    def test_oversized_status_with_nulls_only_loses_nulls(self) -> None:
+        status = self.connected_status()
+        status["autopilot"] = {"reachable": True, "connected": False, "board": None, "platform": None, "firmware": None}
+        assert len(encode_json(status)) > 512
+        expected = self.without_nulls(status)
+        expected["autopilot"] = {"reachable": True, "connected": False}
+        assert encode_status(status) == encode_json(expected)
+
+    def test_connected_status_drops_firmware_and_platform(self) -> None:
+        status = self.connected_status()
+        expected = self.without_nulls(status)
+        assert len(encode_json(expected)) > MAX_ATTRIBUTE_BYTES
+        expected["autopilot"] = {"reachable": True, "connected": True, "board": "Navigator"}
+        assert encode_status(status) == encode_json(expected)
+
+    def test_worst_case_fits_in_one_attribute(self) -> None:
+        raw = encode_status(worst_case_status())
+        assert len(encode_json(worst_case_status())) > 3 * MAX_ATTRIBUTE_BYTES
+        assert len(raw) <= MAX_ATTRIBUTE_BYTES
+        decoded = json.loads(raw.decode("utf-8"))
+        assert list(decoded) == ["v", "ts", "wifi", "last_cmd"]
+        assert decoded["wifi"]["ssid"] == SSID_32_BYTES
+        assert decoded["wifi"]["state"] == "disconnected"
+        assert "error" not in decoded["wifi"]
+        assert decoded["last_cmd"]["error"] == TRUNCATED_ERROR
+
+    def test_long_ssid_and_errors_with_a_short_hostname_keep_the_addresses(self) -> None:
+        status = worst_case_status()
+        status["hostname"] = "blueos"
+        status["wifi"]["error"] = status["last_cmd"]["error"] = "Wi-Fi Manager rejected the request: " + "x" * 100
+        raw = encode_status(status)
+        assert len(raw) <= MAX_ATTRIBUTE_BYTES
+        decoded = json.loads(raw)
+        assert list(decoded) == ["v", "ts", "hostname", "wifi", "ethernet", "last_cmd"]
+        assert decoded["wifi"]["ssid"] == SSID_32_BYTES
+        assert decoded["ethernet"]["ips"] == ["192.168.0.100", "192.168.1.101"]
+        assert len(decoded["last_cmd"]["error"]) == 60
+
+    def test_reductions_are_applied_in_order(self) -> None:
+        status = worst_case_status()
+        payload = encode_status(status, limit=10_000)
+        for applied in range(1, len(REDUCTION_CHECKS) + 1):
+            payload = encode_status(status, limit=len(payload) - 1)
+            decoded = json.loads(payload)
+            assert [check(decoded) for check in REDUCTION_CHECKS] == [
+                index < applied for index in range(len(REDUCTION_CHECKS))
+            ]
+        assert list(decoded) == list(worst_case_status())
+
+    def test_whole_sections_are_dropped_last(self) -> None:
+        order = ["autopilot", "blueos_version", "uptime_s", "zerotier", "hostname", "ethernet", "last_cmd", "wifi"]
+        status = worst_case_status()
+        payload = encode_status(status, limit=10_000)
+        for _ in REDUCTION_CHECKS:
+            payload = encode_status(status, limit=len(payload) - 1)
+        for dropped in range(1, len(order) + 1):
+            payload = encode_status(status, limit=len(payload) - 1)
+            assert list(json.loads(payload)) == [key for key in status if key not in order[:dropped]]
+        assert json.loads(payload) == {"v": "0.2", "ts": NOW}
+
+    @pytest.mark.parametrize("error", [LONG_ERROR, "\U0001f6a8" * 100, "x" * 61])
+    def test_errors_are_truncated_on_a_character_boundary(self, error: str) -> None:
+        status = worst_case_status()
+        status["wifi"]["error"] = status["last_cmd"]["error"] = error
+        raw = encode_status(status, limit=len(encode_status(status, limit=10_000)) - 1)
+        decoded = json.loads(raw.decode("utf-8"))
+        assert decoded["wifi"]["error"] == decoded["last_cmd"]["error"] == error[:57] + "..."
+        assert len(decoded["last_cmd"]["error"]) == 60
+
+    def test_short_errors_are_not_truncated(self) -> None:
+        status = worst_case_status()
+        status["wifi"]["error"] = status["last_cmd"]["error"] = "x" * 60
+        decoded = json.loads(encode_status(status))
+        assert decoded["last_cmd"]["error"] == "x" * 60
+
+    @pytest.mark.parametrize(
+        "path, value",
+        [
+            (("hostname",), "h" * 600),
+            (("blueos_version",), "\u00e7" * 400),
+            (("wifi", "state"), "s" * 1000),
+            (("last_cmd", "cmd"), "\U0001f6a4" * 200),
+        ],
+    )
+    def test_absurd_values_still_fit(self, path: Tuple[str, ...], value: str) -> None:
+        status = worst_case_status()
+        parent = status if len(path) == 1 else status[path[0]]
+        parent[path[-1]] = value
+        raw = encode_status(status)
+        assert len(raw) <= MAX_ATTRIBUTE_BYTES
+        decoded = json.loads(raw)
+        assert decoded["v"] == "0.2"
+        assert decoded["ts"] == NOW
+
+    def test_does_not_modify_its_input(self) -> None:
+        status = worst_case_status()
+        encode_status(status)
+        assert status == worst_case_status()
 
 
 class TestChunkedWriteBuffer:
@@ -533,7 +849,7 @@ class TestSliceForOffset:
     async def test_long_read_reassembles_payload(self, handler: CommandHandler, wifi: FakeWifi) -> None:
         wifi.status["ssid"] = "A-Rather-Long-Network-Name-32b!!"
         await handler.handle({"cmd": "set_hotspot", "enabled": True})
-        payload = encode_json(await handler.build_status())
+        payload = encode_status(await handler.build_status())
         mtu_payload = 22
         received = b""
         while True:

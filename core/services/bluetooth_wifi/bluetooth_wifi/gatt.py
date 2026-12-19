@@ -21,7 +21,7 @@ from bluetooth_wifi.protocol import (
     CommandHandler,
     InvalidWriteOffset,
     WriteBufferOverflow,
-    encode_json,
+    encode_status,
     read_offset,
     slice_for_offset,
     status_change_key,
@@ -242,7 +242,7 @@ class StatusCharacteristic(NotifyingCharacteristic):
 
     async def fetch(self) -> Tuple[bytes, bytes]:
         status = await self._handler.build_status()
-        return encode_json(status), status_change_key(status)
+        return encode_status(status), status_change_key(status)
 
     def on_start_notify(self) -> None:
         self._poll_task = self.tasks.spawn(self._poll())

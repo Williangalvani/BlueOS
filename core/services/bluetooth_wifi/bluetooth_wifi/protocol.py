@@ -35,6 +35,10 @@ WIFI_STATUS_KEYS = (
 VOLATILE_STATUS_KEYS = ("ts", "uptime_s")
 MAX_SSID_BYTES = 32
 MAX_CMD_NAME_CHARS = 32
+# A GATT attribute value (and an Android long read) cannot exceed 512 bytes.
+MAX_ATTRIBUTE_BYTES = 500
+MAX_ERROR_CHARS = 60
+MAX_LISTED_IPS = 2
 
 
 class WifiBackend(Protocol):
@@ -187,6 +191,101 @@ def encode_json(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def shorten(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[: max_chars - 3] + "..."
+
+
+def _without_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _without_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_without_nulls(item) for item in value]
+    return value
+
+
+def _section(status: Dict[str, Any], name: str) -> Dict[str, Any]:
+    section = status.get(name)
+    return section if isinstance(section, dict) else {}
+
+
+def _truncate_errors(status: Dict[str, Any]) -> None:
+    for name in ("wifi", "last_cmd"):
+        section = _section(status, name)
+        if isinstance(section.get("error"), str):
+            section["error"] = shorten(section["error"], MAX_ERROR_CHARS)
+
+
+def _limit_ips(status: Dict[str, Any]) -> None:
+    ethernet = _section(status, "ethernet")
+    if isinstance(ethernet.get("ips"), list):
+        ethernet["ips"] = ethernet["ips"][:MAX_LISTED_IPS]
+    if isinstance(status.get("zerotier"), list):
+        status["zerotier"] = status["zerotier"][:MAX_LISTED_IPS]
+
+
+def _drop(*path: str) -> Callable[[Dict[str, Any]], None]:
+    def drop(status: Dict[str, Any]) -> None:
+        parent = _section(status, path[0]) if len(path) > 1 else status
+        parent.pop(path[-1], None)
+
+    return drop
+
+
+STATUS_REDUCTIONS: List[Callable[[Dict[str, Any]], None]] = [
+    _truncate_errors,
+    _limit_ips,
+    _drop("autopilot", "firmware"),
+    _drop("autopilot", "platform"),
+    _drop("wifi", "error"),
+    # Last resort for long hostnames, SSIDs and errors combined: whole sections, least useful for provisioning first.
+    *(
+        _drop(key)
+        for key in ("autopilot", "blueos_version", "uptime_s", "zerotier", "hostname", "ethernet", "last_cmd", "wifi")
+    ),
+]
+
+
+def encode_status(status: Dict[str, Any], limit: int = MAX_ATTRIBUTE_BYTES) -> bytes:
+    """Encode ``status`` as JSON of at most ``limit`` bytes.
+
+    Null values are left out (consumers treat a missing key as null), and so is ``wifi.wpa_state`` when
+    ``wifi.state`` is known. If it is still too long, ``STATUS_REDUCTIONS`` are applied in order until it fits.
+    """
+    compact: Dict[str, Any] = _without_nulls(status)
+    wifi = _section(compact, "wifi")
+    if "state" in wifi:
+        wifi.pop("wpa_state", None)
+    payload = encode_json(compact)
+    for reduce in STATUS_REDUCTIONS:
+        if len(payload) <= limit:
+            break
+        reduce(compact)
+        payload = encode_json(compact)
+    return payload
+
+
+def encode_scan(scan: Dict[str, Any], limit: int = MAX_ATTRIBUTE_BYTES) -> bytes:
+    """Encode ``scan`` as JSON of at most ``limit`` bytes, keeping as many of its leading networks as fit.
+
+    Networks are expected strongest first, so the weakest ones are left out.
+    """
+    networks = scan.get("networks")
+    kept: List[Any] = []
+    fitted = dict(scan, networks=kept)
+    payload = encode_json(fitted)
+    if len(payload) > limit and isinstance(fitted.get("error"), str):
+        fitted["error"] = shorten(fitted["error"], MAX_ERROR_CHARS)
+        payload = encode_json(fitted)
+    for network in networks if isinstance(networks, list) else []:
+        kept.append(network)
+        candidate = encode_json(fitted)
+        if len(candidate) > limit:
+            kept.pop()
+            break
+        payload = candidate
+    return payload
+
+
 def status_change_key(status: Dict[str, Any]) -> bytes:
     """Encode ``status`` without the fields that change on every refresh."""
     return encode_json({key: value for key, value in status.items() if key not in VOLATILE_STATUS_KEYS})
@@ -325,7 +424,7 @@ class CommandHandler:
         }
 
     def scan_payload(self) -> bytes:
-        return encode_json(self._scan)
+        return encode_scan(self._scan)
 
 
 def _validate_connect(command: Dict[str, Any]) -> Optional[str]:
